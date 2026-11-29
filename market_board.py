@@ -13,7 +13,10 @@ CHANNEL_NAME = '경매장시세'
 DEFAULT_GUILD = 1462029945034375181
 # Stable ownership marker, independent of display data and software version.
 MARKER = 'KR PvP 경매장 시세판'
-FACTIONS = (('horde', '호드'), ('alliance', '얼라이언스'))
+SECTIONS = (('raid', '레이드 준비물'), ('top', '전체 품목'))
+ROW_LIMIT = 20
+COLUMN_LABELS = '개당 최저가 / 일일 판매량 추정치'
+COLOR = 0x365B79
 STATUS = {'ready': '정상', 'partial': '관측 부족', 'stale': '오래된 자료',
           'unavailable': '자료 없음'}
 
@@ -48,37 +51,75 @@ def faction_value(cell, house):
     return f"{money(cell.get('min_unit_copper'))} / {qty}"
 
 
-def render(board):
-    """Text alternative in fixed faction order, including on narrow clients."""
-    houses = board.get('houses') or {}
-    lines = [f"상태: {STATUS.get(board.get('status'), '자료 없음')}",
-             f"자료 기준: {stamp(board.get('as_of'))}"]
-    for key, label in FACTIONS:
-        house = houses.get(key) or {}
-        state = STATUS.get(house.get('status'), '자료 없음')
-        lines.append(f"{label}: {stamp(house.get('as_of'))} · {state}")
-    lines += ['일일 판매량 추정치 순위 (최근 24시간, 양 진영 합산). 실거래 확정 수량이 아닙니다.',
-              clean(board.get('note'), 320)]
-    embeds = [{'title': 'KR PvP 경매장 · 진영별 시세', 'description': '\n'.join(filter(None, lines)),
-               'color': 0x365B79}]
-    for key, title in [('raid', '레이드 준비물'), ('top', '전체 품목')]:
-        fields = []
-        for rank, row in enumerate((board.get(key) or [])[:5], 1):
-            item = clean(row.get('name'), 64) or f"아이템 #{int(row['item_id'])}"
-            values = [faction_value(row.get(side) or {}, houses.get(side) or {})
-                      for side, _ in FACTIONS]
-            fields.append({'name': f'{rank}. {item}', 'value': '\n'.join(values), 'inline': False})
-        section = {'title': f'{title} TOP 5', 'color': 0x365B79}
-        if fields:
-            section['description'] = '첫째 줄 호드 · 둘째 줄 얼라이언스\n개당 최저가 / 일일 판매량 추정치'
-            section['fields'] = fields
-        else:
-            section['description'] = '순위를 표시할 관측 자료가 없습니다.'
+def utf16len(text):
+    return len(text.encode('utf-16-le')) // 2
+
+
+def fit_label(text, limit, item_id):
+    if utf16len(text) <= limit:
+        return text
+    # Keep the rank at the start, and retain an exact identifier if a name is shortened.
+    suffix = f'… #{item_id}'
+    prefix = text.encode('utf-16-le')[:2 * (limit - utf16len(suffix))]
+    return prefix.decode('utf-16-le', errors='ignore') + suffix
+
+
+def filename(key):
+    return f'kr-pvp-market-{key}.png'
+
+
+def payload(board, images):
+    """Use exact alt text when it fits; otherwise put actual rows in embed fields."""
+    house = (board.get('houses') or {}).get('horde') or {}
+    lines = [f"호드 상태: {STATUS.get(house.get('status'), '자료 없음')}",
+             f"자료 기준: {stamp(house.get('as_of'))}",
+             '최근 24시간의 호드 판매량 추정치 순위입니다. 실거래 확정 수량이 아닙니다.']
+    note = clean(board.get('note'), 320)
+    # Ignore old combined-house diagnostics; they do not describe Horde coverage.
+    if note and not re.search(r'alliance|얼라|양\s*진영|두\s*진영|모든 대상 진영', note, re.I):
+        lines.append(note)
+    if board.get('refresh_failed'):
+        lines.append('이번 수집 실패. 마지막 관측 자료입니다.')
+    embeds = [{'title': 'KR PvP 경매장 · 호드 시세', 'description': '\n'.join(lines), 'color': COLOR}]
+    alts, visible = {}, []
+    for key, title in SECTIONS:
+        section = {'title': f'호드 {title} TOP {ROW_LIMIT}', 'color': COLOR}
         embeds.append(section)
-    return embeds
+        entries = []
+        for rank, row in enumerate((board.get(key) or [])[:ROW_LIMIT], 1):
+            item_id = int(row['item_id'])
+            name = clean(row.get('name'), 1024) or f'아이템 #{item_id}'
+            field = {'name': f'{rank}. {name}', 'value': faction_value(row.get('horde') or {}, house),
+                     'inline': False}
+            entries.append((field, item_id))
+        if not entries:
+            section['description'] = '순위를 표시할 관측 자료가 없습니다.'
+            continue
+        section['description'] = COLUMN_LABELS
+        if images.get(key):
+            section['image'] = {'url': 'attachment://' + filename(key)}
+            alt = '\n'.join([section['title'], COLUMN_LABELS, *(
+                f"{f['name']}: {f['value']}" for f, _ in entries)])
+            if utf16len(alt) <= 1024:
+                alts[key] = alt
+                continue  # Do not repeat the same table in fields as well as alt text.
+            alts[key] = f"{section['title']}. 각 순위의 품목명, 가격과 수량은 이 표의 텍스트 필드에 있습니다."
+        section['fields'] = [field for field, _ in entries]
+        visible.extend(entries)
+
+    # Discord's 6000-character limit is per MESSAGE, not per embed. Reserve exact
+    # values and titles first. Short names return their unused share to long ones.
+    budget = 6000 - sum(utf16len(e['title']) + utf16len(e['description']) for e in embeds)
+    budget -= sum(utf16len(f['value']) for f, _ in visible)
+    for remaining, (field, item_id) in zip(range(len(visible), 0, -1),
+            sorted(visible, key=lambda entry: utf16len(entry[0]['name']))):
+        field['name'] = fit_label(field['name'], min(256, budget // remaining), item_id)
+        budget -= utf16len(field['name'])
+    return embeds, alts
 
 
-FILENAME = 'kr-pvp-market.png'
+def render(board):
+    return payload(board, {})[0]
 
 
 def load_icon_reader():
@@ -86,38 +127,28 @@ def load_icon_reader():
     return item_icons
 
 
-def draw(board, icons):
-    from market_table_image import render_table
-    return render_table(board, icons)
+def draw(board, icons, key):
+    from market_table_image import render_section
+    return render_section(board, icons, key)
 
 
-async def board_image(service, board):
-    icons = {}
-    if service is not None and (board.get('raid') or board.get('top')):
+async def board_images(service, board):
+    keys = [key for key, _ in SECTIONS if board.get(key)]
+    icons, images = {}, {}
+    if service is not None and keys:
         try:
             item_icons = await asyncio.to_thread(load_icon_reader)
             icons = await item_icons(service, board)
         except Exception as exc:
             LOG.warning('market icons unavailable (%s)', type(exc).__name__)
-    try:
-        return await asyncio.to_thread(draw, board, icons or {})
-    except Exception as exc:
-        LOG.warning('market image unavailable (%s)', type(exc).__name__)
-        return None
-
-
-def image_payload(embeds):
-    """Keep exact values accessible even if the transcript exceeds Discord's alt limit."""
-    lines = []
-    for section in embeds[1:]:
-        lines.extend([section['title'], section['description']])
-        for row in section.get('fields', []):
-            lines.extend([row['name'], row['value']])
-    alt = '\n'.join(lines)
-    overview = dict(embeds[0], image={'url': 'attachment://' + FILENAME})
-    if len(alt.encode('utf-16-le')) <= 2 * 1024:
-        return [overview], alt
-    return [overview, *embeds[1:]], '진영별 시세 비교표. 전체 품목명, 개당 최저가, 일일 판매량 추정치은 아래 텍스트 표에 있습니다.'
+    for key in keys:
+        try:
+            png = await asyncio.to_thread(draw, board, icons or {}, key)
+            if png:
+                images[key] = png
+        except Exception as exc:
+            LOG.warning('market %s image unavailable (%s)', key, type(exc).__name__)
+    return images
 
 
 def owns(message, bot_id):
@@ -165,35 +196,35 @@ class Publisher:
                     if owns(candidate, bot_id):
                         msg = candidate
                         break
-            text = render(data)
-            png = None
+            images = {}
             if getattr(ch.permissions_for(ch.guild.me), 'attach_files', False):
-                png = await board_image(service, data)
+                images = await board_images(service, data)
 
-            async def update(embeds, file=None):
+            async def update(embeds, files):
                 opts = dict(embeds=[discord.Embed.from_dict(d) for d in embeds],
                             allowed_mentions=discord.AllowedMentions.none())
                 if msg is None:
-                    if file is not None:
-                        opts['file'] = file
+                    if files:
+                        opts['files'] = files
                     return await ch.send(MARKER, silent=True, nonce=str(self.channel_id), **opts)
                 # Explicit replacement, including [] when transitioning to text.
-                await msg.edit(attachments=[file] if file is not None else [], **opts)
+                await msg.edit(attachments=files, **opts)
                 return msg
 
-            if png:
-                embeds, alt = image_payload(text)
-                file = discord.File(io.BytesIO(png), filename=FILENAME, description=alt)
+            embeds, alts = payload(data, images)
+            files = []
+            try:
+                for key, alt in alts.items():
+                    files.append(discord.File(io.BytesIO(images[key]), filename=filename(key), description=alt))
                 try:
-                    msg = await update(embeds, file)
+                    msg = await update(embeds, files)
                 except discord.Forbidden as exc:
-                    if exc.code != 50013:  # Retry only a definitive missing-permission response.
+                    if not files or exc.code != 50013:  # Never duplicate an ambiguous send.
                         raise
-                    msg = await update(text)
-                finally:
+                    msg = await update(render(data), [])
+            finally:
+                for file in files:
                     file.close()
-            else:
-                msg = await update(text)
             self.message_id = msg.id  # A failed pin must not create another post.
             if not msg.pinned:
                 await msg.pin(reason='경매장 시세판 고정')
@@ -222,7 +253,7 @@ async def run(bot, guild_id, channel_id):
                     failed = True
                 board = await market.board()
                 if failed:
-                    board = dict(board, note='이번 수집 실패. 마지막 관측 자료입니다. ' + str(board.get('note') or ''))
+                    board = dict(board, refresh_failed=True)
             except Exception as exc:
                 LOG.warning('market data unavailable (%s)', type(exc).__name__)
                 board = {'status': 'unavailable', 'note': '수집 상태를 확인할 수 없습니다.'}

@@ -10,49 +10,97 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import market_board as m
 
 
-def sample():
-    house = {'status': 'ready', 'as_of': 0}
-    row = {'item_id': 1, 'name': '@everyone **물약**',
-           'alliance': {'min_unit_copper': 10203, 'units': 20},
-           'horde': {'min_unit_copper': None, 'units': 0}}
-    return {'as_of': 0, 'status': 'partial', 'houses': {'alliance': house,
-            'horde': dict(house, status='partial')}, 'note': '<@1>',
-            'top': [row] * 6, 'raid': [row] * 6}
+def sample(count=3):
+    # Poison aggregate and unrelated house data: none of them belong on the board.
+    board = {'as_of': 999999, 'status': 'stale',
+             'houses': {'horde': {'status': 'ready', 'as_of': 0},
+                        'alliance': {'status': 'unavailable', 'as_of': 999999}},
+             'note': '얼라이언스 자료가 없습니다.'}
+    for key, base in [('raid', 100), ('top', 200)]:
+        board[key] = [{'item_id': base+i, 'name': f'@품목 {base+i}', 'units': 88888,
+                       'horde': {'min_unit_copper': 10203+i, 'units': 20+i},
+                       'alliance': {'min_unit_copper': 87654, 'units': 88888}} for i in range(count)]
+    return board
+
+
+def assert_limits(test, embeds, alts):
+    size = lambda s: len(s.encode('utf-16-le')) // 2
+    total = 0
+    test.assertLessEqual(len(embeds), 10)
+    for e in embeds:
+        test.assertLessEqual(size(e['title']), 256)
+        test.assertLessEqual(size(e['description']), 4096)
+        total += size(e['title']) + size(e['description'])
+        test.assertLessEqual(len(e.get('fields', [])), 25)
+        for f in e.get('fields', []):
+            test.assertTrue(0 < size(f['name']) <= 256)
+            test.assertTrue(0 < size(f['value']) <= 1024)
+            total += size(f['name']) + size(f['value'])
+    test.assertLessEqual(total, 6000)
+    for alt in alts.values():
+        test.assertTrue(0 < size(alt) <= 1024)
 
 
 class DisplayTest(unittest.TestCase):
-    def test_aligned_rows_mobile_labels_top_five_and_time(self):
-        overview, raid, top = m.render(sample())
+    def test_20_real_rows_per_section_only_horde_data_and_state(self):
+        board = sample(21)
+        overview, raid, top = m.render(board)
         self.assertIn('1970-01-01 09:00:00 KST', overview['description'])
-        self.assertNotIn('@', str([overview, raid, top]))
-        self.assertIn('레이드', raid['title'])
-        self.assertIn('전체', top['title'])
-        for group in (raid, top):
-            fields = group['fields']
-            self.assertEqual(len(fields), 5)
-            for label in ('얼라이언스', '호드'):
-                self.assertEqual(str(group).count(label), 1)
-            self.assertIn('개당 최저가 / 일일 판매량 추정치', group['description'])
-            for rank, field in enumerate(fields, 1):
-                self.assertFalse(field['inline'])
-                self.assertTrue(field['name'].startswith(f'{rank}. '))
-                h, a = field['value'].splitlines()
-                self.assertIn('1골 2실 3코 / 20개', a)
-                self.assertIn('관측 부족', h)
-                self.assertNotIn('0개', h)
+        self.assertIn('호드 상태: 정상', overview['description'])
+        for poison in ['@', '얼라이언스', '양 진영', '88,888개', '오래된 자료', '자료 없음']:
+            self.assertNotIn(poison, str([overview, raid, top]))
+        for section, key in [(raid, 'raid'), (top, 'top')]:
+            self.assertIn('TOP 20', section['title'])
+            self.assertEqual(len(section['fields']), 20)
+            for rank, (f, row) in enumerate(zip(section['fields'], board[key]), 1):
+                self.assertFalse(f['inline'])
+                self.assertEqual(f['name'], f"{rank}. ＠품목 {row['item_id']}")
+                self.assertEqual(f['value'], f'1골 2실 {2+rank}코 / {19+rank}개')
 
-    def test_accessible_transcript_and_long_alt_fallback(self):
-        board = sample()
-        embeds, alt = m.image_payload(m.render(board))
-        self.assertEqual(len(embeds), 1)
-        self.assertIn('attachment://' + m.FILENAME, embeds[0]['image']['url'])
-        self.assertIn('1골 2실 3코 / 20개', alt)
-        self.assertIn('둘째 줄 얼라이언스', alt)
-        board['raid'][0]['name'] = '🍀' * 64
-        embeds, alt = m.image_payload(m.render(board))
-        self.assertLessEqual(len(alt.encode('utf-16-le')), 2048)
-        self.assertEqual(len(embeds), 3)
-        self.assertIn('1골 2실 3코 / 20개', embeds[-1]['fields'][-1]['value'])
+    def test_horde_backend_diagnostics_are_retained_and_sanitized(self):
+        board = sample(0)
+        board.update(note='호드 수집 공백 · @everyone', refresh_failed=True)
+        overview = m.render(board)[0]['description']
+        self.assertIn('호드 수집 공백 · ＠everyone', overview)
+        self.assertIn('이번 수집 실패', overview)
+        self.assertNotIn('@', overview)
+        board['note'] = 'ALLIANCE feed unavailable'
+        self.assertNotIn('ALLIANCE', m.render(board)[0]['description'])
+
+    def test_short_alt_text_replaces_only_its_own_fields(self):
+        board = sample(3)
+        embeds, alts = m.payload(board, {'raid': b'png'})
+        self.assertEqual(set(alts), {'raid'})
+        self.assertIn('3. ＠품목 102: 1골 2실 5코 / 22개', alts['raid'])
+        self.assertNotIn('품목 202', alts['raid'])
+        self.assertNotIn('fields', embeds[1])
+        self.assertNotIn('image', embeds[2])
+        self.assertEqual(len(embeds[2]['fields']), 3)
+        assert_limits(self, embeds, alts)
+
+    def test_discord_limits_and_actual_values_for_40_long_unicode_rows(self):
+        board = sample(20)
+        max_int = (1 << 63) - 1
+        board['houses']['horde']['status'] = 'partial'
+        for key in ['raid', 'top']:
+            for i, row in enumerate(board[key]):
+                row['name'] = '긴이름🍀' * 220
+                row['horde'] = {'units': max_int-i, 'min_unit_copper': max_int-i}
+        for images in [{}, {'top': b'top'}, {'raid': b'raid', 'top': b'top'}]:
+            embeds, alts = m.payload(board, images)
+            assert_limits(self, embeds, alts)
+            self.assertEqual(set(alts), set(images))
+            for (key, _), section in zip(m.SECTIONS, embeds[1:]):
+                self.assertEqual(len(section['fields']), 20)
+                if key in alts:
+                    self.assertIn('텍스트', alts[key])
+                    self.assertNotIn('긴이름', alts[key])
+                    self.assertEqual(section['image']['url'], 'attachment://' + m.filename(key))
+                for i, f in enumerate(section['fields']):
+                    unit = max_int - i
+                    self.assertEqual(f['value'], f'{unit//10000:,}골 {unit//100%100}실 {unit%100}코 / {unit:,}개 (부분 관측)')
+                    self.assertTrue(f['name'].startswith(f'{i+1}. 긴이름'))
+                    self.assertTrue(f['name'].endswith(f"… #{board[key][i]['item_id']}"))
 
     def test_stale_unavailable_and_partial_do_not_become_zero(self):
         cell = {'units': 0, 'min_unit_copper': 12345}
@@ -142,25 +190,31 @@ class PublisherTest(unittest.IsolatedAsyncioTestCase):
         reader = AsyncMock(return_value=ids)
         thread = threading.get_ident()
 
-        def render_table(b, icons):
+        def render_section(b, icons, key):
             self.assertNotEqual(thread, threading.get_ident())
             self.assertIs(b, board)
             self.assertEqual(icons, ids)
-            return b'png'
+            return key.encode()
 
         with patch.dict(sys.modules, market_item_icons=NS(item_icons=reader),
-                        market_table_image=NS(render_table=render_table)):
+                        market_table_image=NS(render_section=render_section)):
             await self.pub.publish(self.ch, board, service)
             msg, = self.messages
-            first = self.ch.send.await_args.kwargs['file']
-            self.assertIn('20개', first.description)
-            msg.attachments = [NS(id=10, filename=m.FILENAME)]
+            first = self.ch.send.await_args.kwargs['files']
+            self.assertEqual([f.filename for f in first], ['kr-pvp-market-raid.png', 'kr-pvp-market-top.png'])
+            self.assertIn('1. ＠품목 100: 1골 2실 3코 / 20개', first[0].description)
+            self.assertIn('1. ＠품목 200: 1골 2실 3코 / 20개', first[1].description)
+            msg.attachments = [NS(id=10, filename='old.png')]
+            msg.pinned = False
             worker = m.Publisher(self.bot, 12, 13)
             await worker.publish(self.ch, board, service)
             opts = msg.edit.await_args.kwargs
-            second, = opts['attachments']
-            self.assertIsNot(second, first)
-            self.assertEqual(opts['embeds'][0]['image']['url'], 'attachment://' + second.filename)
+            self.assertEqual(len(opts['attachments']), 2)
+            for i, (f, old) in enumerate(zip(opts['attachments'], first), 1):
+                self.assertIsNot(f, old)
+                self.assertEqual(opts['embeds'][i]['image']['url'], 'attachment://' + f.filename)
+                self.assertTrue(f.fp.closed)
+            self.assertEqual(worker.message_id, msg.id)
             reader.assert_awaited_with(service, board)
             self.assertEqual(reader.await_count, 2)
             self.perm.attach_files = False
@@ -169,29 +223,40 @@ class PublisherTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reader.await_count, 2)
             opts = msg.edit.await_args.kwargs
             self.assertEqual(opts['attachments'], [])
-            self.assertNotIn('image', opts['embeds'][0])
-            self.assertIn('20개', opts['embeds'][1]['fields'][0]['value'])
+            for e in opts['embeds'][1:]:
+                self.assertNotIn('image', e)
+                self.assertIn('20개', e['fields'][0]['value'])
             self.ch.send.assert_awaited_once()
-            msg.pin.assert_awaited_once()
+            self.assertEqual(msg.pin.await_count, 2)
 
-    async def test_cold_start_without_rows_and_optional_renderer_failure(self):
+    async def test_cold_start_empty_section_and_independent_renderer_failures(self):
         self.perm.attach_files = True
         service = object()
         reader = AsyncMock(side_effect=ValueError())
-        renderer = MagicMock(side_effect=[None, RuntimeError(), b'png'])
+        renderer = MagicMock(side_effect=[None, b'top', b'raid', RuntimeError(), b'raid'])
         with patch.dict(sys.modules, market_item_icons=NS(item_icons=reader),
-                        market_table_image=NS(render_table=renderer)):
+                        market_table_image=NS(render_section=renderer)):
             await self.pub.publish(self.ch, {}, service)
             reader.assert_not_awaited()
-            self.assertNotIn('file', self.ch.send.await_args.kwargs)
+            renderer.assert_not_called()
+            self.assertNotIn('files', self.ch.send.await_args.kwargs)
             msg, = self.messages
             board = sample()
+            for key, fallback in [('top', 1), ('raid', 2)]:
+                await self.pub.publish(self.ch, board, service)
+                opts = msg.edit.await_args.kwargs
+                attachment, = opts['attachments']
+                self.assertEqual(attachment.filename, m.filename(key))
+                self.assertIn('20개', attachment.description)
+                self.assertIn('20개', opts['embeds'][fallback]['fields'][0]['value'])
+                renderer.assert_called_with(board, {}, 'top')
+            board['top'] = []
             await self.pub.publish(self.ch, board, service)
-            renderer.assert_called_with(board, {})
+            renderer.assert_called_with(board, {}, 'raid')
+            self.assertNotIn('image', msg.edit.await_args.kwargs['embeds'][2])
+            self.assertNotIn('fields', msg.edit.await_args.kwargs['embeds'][2])
+            await self.pub.publish(self.ch, {}, service)
             self.assertEqual(msg.edit.await_args.kwargs['attachments'], [])
-            await self.pub.publish(self.ch, board, service)
-            attachment, = msg.edit.await_args.kwargs['attachments']
-            self.assertIn('20개', attachment.description)
             self.ch.send.assert_awaited_once()
 
     async def test_permission_change_during_upload_retries_only_definitive_denial(self):
@@ -199,16 +264,17 @@ class PublisherTest(unittest.IsolatedAsyncioTestCase):
         normal = self.ch.send.side_effect
 
         async def maybe_send(content, **opts):
-            if 'file' in opts:
+            if 'files' in opts:
                 raise Forbidden()
             return await normal(content, **opts)
 
         self.ch.send.side_effect = maybe_send
-        with patch.object(m, 'board_image', new_callable=AsyncMock, return_value=b'png'):
+        with patch.object(m, 'board_images', new_callable=AsyncMock, return_value={'raid': b'png', 'top': b'png'}):
             await self.pub.publish(self.ch, sample())
             msg, = self.messages
             self.assertTrue(msg.pinned)
-            self.assertNotIn('file', self.ch.send.await_args.kwargs)
+            self.assertNotIn('files', self.ch.send.await_args.kwargs)
+            self.assertEqual(len(self.ch.send.await_args.kwargs['embeds'][1]['fields']), 3)
             msg.edit.side_effect = [Forbidden(), None]
             await self.pub.publish(self.ch, sample())
             self.assertEqual(msg.edit.await_args.kwargs['attachments'], [])

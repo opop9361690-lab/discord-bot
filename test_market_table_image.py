@@ -27,42 +27,64 @@ def board(raid, top):
 
 
 class MarketTableImageTests(unittest.TestCase):
-    def test_no_ranks_no_image_or_font_io(self):
-        for data in ({}, {'raid': [], 'top': [], 'status': 'partial'}):
-            self.assertIsNone(table.render_table(data, {}, 'missing.ttf'))
+    def test_no_section_rows_no_image_or_font_io(self):
+        for key, data in [('top', {}), ('raid', board([], [item(1)])),
+                          ('top', board([item(1)], []))]:
+            self.assertIsNone(table.render_section(data, {}, key, 'missing.ttf'))
+        with self.assertRaises(ValueError):
+            table.render_section({}, {}, 'other')
 
-    def test_two_sections_five_slots_single_column_header(self):
-        records = board([item(i) for i in range(1, 7)], [item(7)])
-        before = copy.deepcopy(records)
-        with patch.object(table, '_write', wraps=table._write) as write:
-            png = table.render_table(records, {})
-        self.assertEqual(records, before)
-        self.assertEqual(png[:8], b'\x89PNG\r\n\x1a\n')
-        with Image.open(BytesIO(png)) as im:
-            im.verify()
-        texts = [(c.args[1], c.args[2], c.args[3]) for c in write.call_args_list]
-        headers = [c for c in texts if c[2] in ('아이템', '얼라이언스', '호드')]
-        self.assertEqual([c[2] for c in headers], ['아이템', '호드', '얼라이언스'])
-        self.assertEqual(len({c[1] for c in headers}), 1)
-        self.assertEqual([c[0] for c in headers], sorted(c[0] for c in headers))
-        labels = [t for _, _, t in texts]
-        self.assertLess(labels.index('레이드 준비물'), labels.index('전체 품목'))
-        self.assertNotIn('상급 보호 물약 6', labels)
-        self.assertEqual(labels.count('순위 자료 없음'), 4)
-        self.assertEqual(labels.count('0개'), 6)
-        self.assertEqual(labels.count('23개 · 부분'), 6)
+    def test_independent_sections_render_only_real_ranks_in_order(self):
+        data = board([item(i) for i in range(1, 23)], [item(81)])
+        before = copy.deepcopy(data)
+        heights = []
+        for key, ids in [('raid', range(1, 21)), ('top', [81])]:
+            with patch.object(table, '_write', wraps=table._write) as write:
+                png = table.render_section(data, {}, key)
+            with Image.open(BytesIO(png)) as im:
+                self.assertEqual(im.format, 'PNG')
+                heights.append(im.height)
+                im.verify()
+            texts = [c.args[3] for c in write.call_args_list]
+            self.assertIn('KR PvP 호드', texts)
+            self.assertIn(table.SECTIONS[key] + ' TOP 20', texts)
+            self.assertIn('개당 최저가', texts)
+            self.assertIn('일일 판매량 추정치', texts)
+            self.assertEqual([c.args[3] for c in write.call_args_list if c.args[1] == 8],
+                             [str(n) for n in range(1, len(ids)+1)])
+            self.assertEqual([t for t in texts if t.startswith('상급 보호 물약')],
+                             [item(i)['name'] for i in ids])
+            self.assertFalse(any('얼라이언스' in t or 'alliance' in t.lower() for t in texts))
+            self.assertNotIn('순위 자료 없음', texts)
+            self.assertNotIn('0개', texts)
+            self.assertEqual(texts.count('23개 · 부분'), len(ids))
+        self.assertLess(heights[1], 350)
+        self.assertLess(heights[1], heights[0])
+        self.assertEqual(data, before)
+
+    def test_missing_horde_never_falls_back_to_other_faction(self):
+        data = board([item(1)], [])
+        del data['houses']['horde'], data['raid'][0]['horde']
+        with patch.object(table, '_write', wraps=table._write) as write, \
+                patch.object(table, '_coin', wraps=table._coin) as coin:
+            table.render_section(data, {}, 'raid')
+        texts = [c.args[3] for c in write.call_args_list]
+        self.assertIn('자료 없음', texts)
+        self.assertFalse(any('얼라이언스' in t or 'alliance' in t.lower() for t in texts))
+        self.assertNotIn('0개', texts)
+        coin.assert_not_called()
 
     def test_pastes_real_pixels_missing_or_corrupt_icon_is_a_placeholder(self):
-        data = board([item(1)], [item(1)])
+        data = board([item(1), item(1)], [])
         hotpink = (253, 2, 176)
         with patch.object(table, '_thumb', wraps=table._thumb) as decode:
-            supplied = table.render_table(data, {1: picture(hotpink)})
+            supplied = table.render_section(data, {1: picture(hotpink)}, 'raid')
         self.assertEqual(decode.call_count, 1)  # repeated ID, two distinct ranks
         with Image.open(BytesIO(supplied)) as im:
             self.assertGreaterEqual(sum(px == hotpink for px in im.getdata()), 2*40*40)
-        unknown = table.render_table(data, {})
+        unknown = table.render_section(data, {}, 'raid')
         self.assertNotEqual(supplied, unknown)
-        self.assertEqual(table.render_table(data, {1: b'invalid PNG'}), unknown)
+        self.assertEqual(table.render_section(data, {1: b'invalid PNG'}, 'raid'), unknown)
         self.assertIsNone(table._thumb(picture('black', size=(1025, 1024))))
         self.assertIsNotNone(table._thumb(picture('navy', fmt='JPEG')))
 
@@ -72,10 +94,11 @@ class MarketTableImageTests(unittest.TestCase):
             with self.subTest(copper=copper):
                 self.assertEqual(table._cell({'min_unit_copper': copper}, 'ready')[0], digits)
         data = board([item(1)], [])
+        data['raid'][0]['horde']['min_unit_copper'] = 23004567
         with patch.object(table, '_coin', wraps=table._coin) as coin, \
                 patch.object(table, '_write', wraps=table._write) as write:
-            table.render_table(data, {})
-        self.assertEqual([c.args[3] for c in coin.call_args_list], [2,0,1,2])
+            table.render_section(data, {}, 'raid')
+        self.assertEqual([c.args[3] for c in coin.call_args_list], [0,1,2])
         self.assertFalse(any('골드' in c.args[3] or '실버' in c.args[3] or '코퍼' in c.args[3]
                              for c in write.call_args_list))
 
@@ -95,13 +118,16 @@ class MarketTableImageTests(unittest.TestCase):
 
     def test_long_korean_and_sqlite_max_are_drawn_in_column_without_data_loss(self):
         row = item(3)
-        row['name'] = '최상급치유의물약' * 15
+        row['name'] = ('최상급치유의물약' * 24)[:160]
         row['horde'] = {'min_unit_copper': 2**63-1, 'units': 2**63-1}
         with patch.object(table, '_write', wraps=table._write) as write, \
                 patch.object(table, '_coin', wraps=table._coin) as coins:
-            png = table.render_table(board([row], []), {})
+            png = table.render_section(board([row]*20, []), {}, 'raid')
         with Image.open(BytesIO(png)) as im:
             canvas_width, canvas_height = im.size
+            self.assertLessEqual(canvas_height, 4096)
+            self.assertLessEqual(canvas_width, 1200)
+        self.assertLess(len(png), 8*1024*1024)
         seen_names, qty_text = [], []
         largest_gold = f'{(2**63-1)//10000:,}'
         found_gold = False
@@ -114,15 +140,16 @@ class MarketTableImageTests(unittest.TestCase):
             if text and set(text) <= set(row['name']):
                 seen_names.append(text)
                 self.assertLess(right, table.CUTS[1])
-            if x == table.CUTS[1]+16 and text not in ('호드',):
+            if table.CUTS[1] <= x < table.CUTS[2] and y > 148:
                 self.assertLess(right, table.CUTS[2])
                 if text == largest_gold:
                     found_gold = True
+            if x == table.CUTS[2]+16 and y > 148:
                 qty_text.append(text)
         self.assertTrue(found_gold)
         self.assertIn(f'{2**63-1:,}개', ''.join(qty_text))
-        self.assertEqual(''.join(seen_names), row['name'])
-        for call in coins.call_args_list[:3]:
+        self.assertEqual(''.join(seen_names), row['name'] * 20)
+        for call in coins.call_args_list:
             self.assertLess(call.args[1]+20, table.CUTS[2])
 
 

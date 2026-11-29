@@ -59,13 +59,19 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.opener.stop)
 
     async def test_one_request_per_visible_item_and_shared_download(self):
-        b = {**board(2, 1, True, '3', -1, 91), 'raid': board(1, 2, 3, 3, 3, 90)['top']}
+        b = {**board(2, 1, True, '3', -1), 'raid': board(1, 2, 3, 3, 3)['top']}
         result = await asyncio.gather(*(m.item_icons(self.service, b) for _ in range(5)))
         self.assertEqual(result, [{1: JPEG, 2: JPEG, 3: JPEG}] * 5)
         self.assertEqual(len(self.calls), 1 + 3 + 1)
         self.assertEqual(self.service.api.token, '')  # unrelated market refresh token unchanged
         self.assertEqual(await m.item_icons(self.service, board(1)), {1: JPEG})
         self.assertEqual(len(self.calls), 5)
+
+    async def test_twenty_per_section_including_last_rank(self):
+        b = {**board(*range(1, 22)), 'raid': board(*range(101, 122))['top']}
+        result = await m.item_icons(self.service, b)
+        self.assertEqual(set(result), set(range(1, 21)) | set(range(101, 121)))
+        self.assertEqual(len(self.calls), 42)  # OAuth, forty distinct item IDs, one shared URL
 
     async def test_missing_setup_or_empty_board(self):
         self.assertEqual(await m.item_icons(None, board(1)), {})

@@ -1,4 +1,4 @@
-"""KR WoW: Forever PvP auctions (stdlib, Python 3.9+).
+"""KR WoW: Forever PvP Horde auctions (stdlib, Python 3.9+).
 Call refresh on startup/hourly; board reads SQLite only. Indexes can contain the
 same houses for PvP and Normal. Defaults follow the community's KR-aware group
 mapping (not Blizzard-published): https://auctionhouse.tk.gg/data/#markets .
@@ -23,9 +23,10 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode
 
 LOG = logging.getLogger(__name__)
-F = ('alliance', 'horde')
-LABEL = {'alliance':'Alliance Auction House', 'horde':'Horde Auction House'}
-PVP = {'alliance':110,'horde':113}
+F = ('horde',)
+LABEL = {'horde':'Horde Auction House'}
+PVP = {'horde':113}
+TOP_LIMIT = 20
 API = 'https://kr.api.blizzard.com'
 ROOT = '/data/wow/ruleset/1/auctions/'
 DAY, GAP = 86400, 5400
@@ -110,9 +111,9 @@ class Blizzard:
             if exc.code != 404:
                 raise
             index, _ = self.get(ROOT+'index')
-        for faction, house in houses.items():
-            if [label(x) for x in index['auctions'] if x.get('id') == house] != [LABEL[faction]]:
-                raise MappingError('설정한 경매장 ID와 블리자드 진영이 일치하지 않습니다')
+        house = houses['horde']
+        if [label(x) for x in index['auctions'] if isinstance(x,dict) and x.get('id') == house] != [LABEL['horde']]:
+            raise MappingError('설정한 경매장 ID가 호드 경매장과 일치하지 않습니다')
 
     def snapshot(self, faction, house, now):
         route = ROOT+str(house)
@@ -205,7 +206,9 @@ def diagnostic(exc):
 
 class MarketService:
     def __init__(self, dbpath, houses, witnesses, api, raid_ids=None, clock=time.time):
-        self.dbpath, self.houses, self.witnesses = dbpath, houses, witnesses
+        self.dbpath = dbpath
+        self.houses = {f:houses[f] for f in F if f in houses}
+        self.witnesses = {f:witnesses[f] for f in F if f in witnesses}
         self.api, self.clock = api, clock
         self.raid = frozenset(RAID if raid_ids is None else raid_ids)
         self.config_error = ''
@@ -225,8 +228,6 @@ class MarketService:
                 witness = os.getenv(prefix+'_AUCTION_ID')
                 if witness:
                     service.witnesses[f] = pos(int(witness))
-            if len(set(service.houses.values())) != 2:
-                raise MarketError('진영별 경매장 ID 중복')
             if 'WOW_RAID_ITEM_IDS' in os.environ:
                 ids = os.environ['WOW_RAID_ITEM_IDS'].split(',')
                 if len(ids) > 500:
@@ -257,9 +258,12 @@ class MarketService:
                 ts, rows = self.api.snapshot(f,h,int(self.clock()))
                 with database(self.dbpath) as db:
                     db.execute('BEGIN IMMEDIATE')
-                    proof = db.execute('SELECT witness FROM proof WHERE house=? AND faction=?',(h,f)).fetchone()
+                    proof = db.execute('SELECT faction,witness FROM proof WHERE house=?',(h,)).fetchone()
+                    # Never relabel historical data if a stored house ID conflicts.
+                    if proof and proof[0] != f:
+                        raise MappingError('저장된 경매장 식별 정보가 호드와 일치하지 않습니다')
                     witness = self.witnesses.get(f)
-                    if not proof or (witness and witness != proof[0]):
+                    if not proof or (witness and witness != proof[1]):
                         # Zero = community-mapped default plus live faction label; a
                         # nonzero witness = independently observed in-game auctionID.
                         if (h != PVP[f] or witness) and (0,witness) not in rows:
@@ -277,7 +281,7 @@ class MarketService:
         # Only resolve items actually selected; cache 404s briefly and keep previous
         # data when name lookup fails. Public board reads never perform a request.
         try:
-            board = self._view(F)
+            board = self._view()
             wanted = {x['item_id'] for x in board['top']+board['raid']}
             now = int(self.clock())
             with database(self.dbpath) as db:
@@ -291,72 +295,64 @@ class MarketService:
         return result
 
     async def board(self):
-        return await asyncio.to_thread(self._view,F)
+        return await asyncio.to_thread(self._view)
 
     async def report(self,faction):
         if faction not in F:
             raise ValueError('unknown faction')
-        out = await asyncio.to_thread(self._view,(faction,))
+        out = await self.board()
         for key in ('top','raid'):
             out[key] = [{**r[faction],'name':r['name'],'item_id':r['item_id']} for r in out[key]]
         out['faction'] = faction
         return out
 
-    def _view(self,factions):
+    def _view(self):
         now = int(self.clock())
-        houses = {f:{'as_of':None,'coverage_hours':0.0,'status':'unavailable'} for f in factions}
-        out = {'houses':houses,'as_of':None,'coverage_hours':0.0,'status':'unavailable','top':[],'raid':[],'note':NOTE}
+        state = {'as_of':None,'coverage_hours':0.0,'status':'unavailable'}
+        out = {'houses':{'horde':state},**state,'top':[],'raid':[],'note':NOTE}
         if self.config_error:
             out['note'] = self.config_error+'. '+NOTE
             return out
         try:
+            house = self.houses['horde']
+            witness = self.witnesses.get('horde')
             with database(self.dbpath) as db:
                 db.execute('BEGIN')
-                for f in factions:
-                    h = self.houses[f]
-                    if f in self.blocked:
-                        continue
-                    last = db.execute('SELECT ts FROM head JOIN proof USING(house) WHERE house=? AND faction=? AND (? IS NULL OR witness=?)',(h,f,self.witnesses.get(f),self.witnesses.get(f))).fetchone()
-                    if last:
-                        houses[f]['as_of'] = last[0]
-                times = [s['as_of'] for s in houses.values() if s['as_of'] is not None]
-                # One window for both houses. When everything is old, age events
-                # out against wall time instead of presenting an ancient 24h view.
-                anchor = max(times) if times and now-max(times)<=GAP else now
-                start = anchor-DAY
-                for f in factions:
-                    s = houses[f]
-                    if s['as_of'] is None:
-                        continue
-                    seconds, = db.execute('SELECT COALESCE(SUM(end-max(start,?)),0) FROM spans WHERE house=? AND end>? AND end<=?',(start,self.houses[f],start,anchor)).fetchone()
-                    s['coverage_hours'] = min(DAY,seconds)/3600
-                    s['status'] = 'stale' if now-s['as_of']>GAP else ('ready' if seconds>=DAY-120 else 'partial')
-                statuses = [s['status'] for s in houses.values()]
-                out['status'] = next((st for st in ('unavailable','stale','partial') if st in statuses),'ready')
-                out['as_of'] = max(times) if times else None
-                out['coverage_hours'] = min(s['coverage_hours'] for s in houses.values())
-                messages = dict(self.errors)
-                reasons = list(dict.fromkeys(messages[f] for f in factions if f in messages))
-                if out['status'] in ('unavailable','stale') or out['coverage_hours'] == 0:
-                    reasons.append('모든 대상 진영에서 최근 비교 가능한 관측이 있어야 순위를 표시합니다')
+                last = None if 'horde' in self.blocked else db.execute(
+                    "SELECT ts FROM head JOIN proof USING(house) WHERE house=? AND faction='horde' AND (? IS NULL OR witness=?)",
+                    (house,witness,witness)).fetchone()
+                if last:
+                    ts, = last
+                    stale = now-ts > GAP
+                    anchor = now if stale else ts
+                    start = anchor-DAY
+                    seconds, = db.execute('SELECT COALESCE(SUM(end-max(start,?)),0) FROM spans WHERE house=? AND end>? AND end<=?',
+                                          (start,house,start,anchor)).fetchone()
+                    state.update(as_of=ts, coverage_hours=min(DAY,seconds)/3600,
+                                 status='stale' if stale else ('ready' if seconds>=DAY-120 else 'partial'))
+                    out.update(state)
+                reasons = [self.errors['horde']] if 'horde' in self.errors else []
+                if state['status'] in ('unavailable','stale') or not state['coverage_hours']:
+                    reasons.append('호드 경매장에 최근 비교 가능한 관측이 있어야 순위를 표시합니다')
                 out['note'] = ('. '.join(reasons)+'. ' if reasons else '')+NOTE
-                if out['status'] in ('unavailable','stale') or out['coverage_hours'] == 0:
+                if state['status'] in ('unavailable','stale') or not state['coverage_hours']:
                     return out
-                ids = [self.houses[f] for f in factions]
-                q = 'SELECT item,SUM(units) AS n FROM sales WHERE end>? AND end<=? AND house IN ('+','.join('?' for _ in ids)+')'
                 for key,selection in [('top',None),('raid',sorted(self.raid))]:
                     if selection == []:
                         continue
                     restrict = '' if selection is None else ' AND item IN ('+','.join('?' for _ in selection)+')'
-                    for item,total in db.execute(q+restrict+' GROUP BY item ORDER BY n DESC,item LIMIT 5',[start,anchor,*ids,*(selection or [])]):
-                        nm = db.execute('SELECT name FROM names WHERE item=?',(item,)).fetchone()
-                        row = {'item_id':item,'name':nm[0] if nm and nm[0] else '아이템 #'+str(item),'units':total}
-                        for f in factions:
-                            h = self.houses[f]
-                            units, = db.execute('SELECT COALESCE(SUM(units),0) FROM sales WHERE house=? AND item=? AND end>? AND end<=?',(h,item,start,anchor)).fetchone()
-                            price = db.execute('SELECT price FROM prices WHERE house=? AND item=?',(h,item)).fetchone()
-                            row[f] = {'units':units,'min_unit_copper':price[0] if price else None}
-                        out[key].append(row)
+                    # Rank each list separately, then join only its selected rows.
+                    q = '''WITH ranked AS (
+                              SELECT item,SUM(units) AS n FROM sales WHERE house=? AND end>? AND end<=?'''+restrict+'''
+                              GROUP BY item ORDER BY n DESC,item ASC LIMIT ?)
+                           SELECT r.item,r.n,names.name,prices.price FROM ranked r
+                           LEFT JOIN names ON names.item=r.item
+                           LEFT JOIN prices ON prices.item=r.item AND prices.house=?
+                           ORDER BY r.n DESC,r.item ASC'''
+                    for item,units,name,price in db.execute(q,(house,start,anchor,*(selection or []),TOP_LIMIT,house)):
+                        out[key].append({'item_id':item,'name':name or '아이템 #'+str(item),'units':units,
+                                         'horde':{'units':units,'min_unit_copper':price}})
         except Exception as exc:
+            state['status'] = 'unavailable'
             out.update(status='unavailable',top=[],raid=[],note=diagnostic(exc)+'. '+NOTE)
         return out

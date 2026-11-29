@@ -1,4 +1,4 @@
-"""Optional Blizzard artwork for the ten visible Forever auction board rows.
+"""Optional Blizzard artwork for up to forty visible Forever auction board rows.
 
 A separate, serial Blizzard client keeps token refreshes independent of the
 auction collector. CDN requests never use its authenticated request method.
@@ -21,7 +21,7 @@ REGIONS = ('us', 'eu', 'kr', 'tw')
 ICON_PATH = re.compile(r'/(?:[a-zA-Z0-9_-]+/)*icons/[0-9]{1,3}/[a-zA-Z0-9_.-]+\.(?:jpe?g|png)', re.I)
 JSON_LIMIT, ICON_LIMIT = 32 * 1024, 64 * 1024
 CACHE_SIZE, HIT_TTL, MISS_TTL = 96, 24 * 3600, 300  # <= 6 MiB of image payload
-BUDGET, IO_TIMEOUT = 15.0, 3.0
+BUDGET, IO_TIMEOUT = 35.0, 3.0
 
 
 def _cdn_url(raw):
@@ -142,7 +142,7 @@ async def item_icons(service, board) -> dict[int, bytes]:
     for key in ('raid', 'top'):
         rows = board.get(key) if isinstance(board, dict) else None
         if isinstance(rows, (tuple, list)):
-            for row in rows[:5]:
+            for row in rows[:20]:
                 item = row.get('item_id') if isinstance(row, dict) else None
                 if type(item) is int and 0 < item < 2**63:
                     ids[item] = None

@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import re
-from datetime import timedelta
+from guild_tickets import Tickets, TicketView
 
 import discord
 from discord import app_commands
@@ -13,8 +13,8 @@ from forever_character import EquipmentView, ForeverAPI, LookupProblem, register
 CHANNEL_ID = 1572975822489526343  # 겜코 와우포에버 / ┆길드가입신청
 APPLY = 'wowguild:apply:v1'
 DETAILS = 'wowguild:details:v1'
-COOLDOWN = timedelta(minutes=15)
-PANEL = ('**와우 길드 가입 신청**\n버튼을 누르면 이 채널에 신청이 새 메시지로 남습니다.\n'
+TICKET_CATEGORY_ID = 1570035668640342137  # 문의 보관함
+PANEL = ('**와우 길드 가입 신청**\n버튼을 누르면 문의 보관함에 나의 비공개 길드 신청 채널이 열립니다.\n'
          '스트리머가 등업 때 입력한 진영과 캐릭터명을 확인한 뒤 게임 안에서 초대합니다.')
 logger = logging.getLogger(__name__)
 
@@ -75,7 +75,7 @@ class GuildApplications:
         self.bot, self.guild_id = bot, guild_id
         self.log_id, self.role_id = log_id, role_id
         self.api = ForeverAPI()
-        self.in_flight = set()
+        self.tickets = Tickets(self, TICKET_CATEGORY_ID)
         self.panel_lock = asyncio.Lock()
 
     def right_place(self, interaction):
@@ -105,36 +105,7 @@ class GuildApplications:
     async def apply(self, it):
         if not self.right_place(it):
             return await it.response.send_message('길드가입신청 채널에서 신청해 주세요.', ephemeral=True)
-        await it.response.defer(ephemeral=True, thinking=True)
-        member_id = it.user.id
-        if member_id in self.in_flight:
-            return await it.edit_original_response(content='이미 신청을 접수하고 있습니다.')
-        self.in_flight.add(member_id)
-        try:
-            role = it.guild.get_role(self.role_id)
-            perms = it.channel.permissions_for(it.guild.me)
-            if not (perms.view_channel and perms.send_messages and perms.embed_links and perms.read_message_history):
-                result = '봇의 신청 채널 권한이 부족해 접수하지 않았습니다. 운영진에게 알려 주세요.'
-            elif not role:
-                result = '초대 정보를 확인할 스트리머 역할이 없어 접수하지 않았습니다. 운영진에게 알려 주세요.'
-            else:
-                cutoff = discord.utils.utcnow() - COOLDOWN
-                async for msg in it.channel.history(limit=None, after=cutoff):
-                    if applicant(msg, self.bot.user.id) == member_id:
-                        result = '이미 신청이 접수됐습니다. 15분 동안은 중복 신청을 받지 않습니다.'
-                        break
-                else:
-                    notice = discord.Embed(title='길드 초대 요청', description=f'신청자: <@{member_id}>')
-                    await it.channel.send(content='새 길드 가입 신청이 있습니다.', silent=True,
-                                          embed=notice, view=DetailsView(self),
-                                          allowed_mentions=discord.AllowedMentions.none())
-                    result = '길드 가입 신청을 접수했습니다. 스트리머가 확인한 뒤 게임 안에서 초대합니다.'
-        except discord.HTTPException:
-            logger.exception('길드 초대 요청 처리 실패')
-            result = '접수 여부를 확인하지 못했습니다. 채널에 초대 요청이 없다면 잠시 뒤 다시 눌러 주세요.'
-        finally:
-            self.in_flight.discard(member_id)
-        await it.edit_original_response(content=result)
+        await self.tickets.open(it)
 
     async def signup(self, it, uid):
         logs = it.guild.get_channel(self.log_id)
@@ -192,6 +163,8 @@ def install(bot, guild_id, log_id, role_id):
     feature = GuildApplications(bot, guild_id, log_id, role_id)
     bot.add_view(ApplyView(feature))
     bot.add_view(DetailsView(feature))
+    bot.add_view(TicketView(feature.tickets))
+    bot.add_listener(feature.tickets.ready, 'on_ready')
     bot.add_listener(feature.ensure_panel, 'on_ready')
 
     @bot.tree.command(name='내캐릭터', description='내 등업 기록에 등록한 한국 포에버 캐릭터와 장비를 나만 봅니다.')

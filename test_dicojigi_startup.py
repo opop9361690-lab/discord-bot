@@ -21,6 +21,7 @@ class Startup(unittest.IsolatedAsyncioTestCase):
                 ids = {c.custom_id for view in bot.persistent_views for c in view.children}
                 self.assertIn('verify_btn', ids)
                 self.assertIn('persistent_streamer_auth_btn', ids)
-                self.assertGreaterEqual(len(ids), 4)
+                self.assertTrue({'wowguild:apply:v1', 'wowguild:details:v1',
+                                 'wowguild:ticket:invite:v1', 'wowguild:ticket:extend:v1'}.issubset(ids))
             finally:
                 await bot.close()

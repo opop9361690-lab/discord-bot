@@ -41,31 +41,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
                     user=N(id=55, roles=[]), response=AsyncMock(), edit_original_response=AsyncMock(),
                     message=msg(g.DETAILS))
 
-    async def test_new_public_message_silent_no_mentions_no_character_data(self):
+    async def test_public_button_only_opens_private_workflow(self):
+        self.feature.tickets.open = AsyncMock()
         await self.feature.apply(self.it)
-        opts = self.channel.send.await_args.kwargs
-        self.assertEqual(opts['allowed_mentions'].to_dict(), {'parse':[]})
-        self.assertTrue(opts['silent'])
-        self.assertNotIn('@', opts['content'])
-        self.assertEqual(opts['embed'].description, '신청자: <@55>')
-        self.assertTrue(opts['view'].is_persistent())
-        self.it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-
-    async def test_duplicate_after_restart(self):
-        self.channel.history = history(msg(g.DETAILS))
-        await self.feature.apply(self.it)
+        self.feature.tickets.open.assert_awaited_once_with(self.it)
         self.channel.send.assert_not_awaited()
-        self.assertIn('중복', self.it.edit_original_response.await_args.kwargs['content'])
-
-    async def test_no_ping_permission(self):
-        self.role.mentionable = False
-        await self.feature.apply(self.it)
-        self.channel.send.assert_awaited_once()
-
-    async def test_other_member_not_blocked(self):
-        self.channel.history = history(msg(g.DETAILS, 555))
-        await self.feature.apply(self.it)
-        self.channel.send.assert_awaited_once()
 
     async def test_wrong_channel(self):
         self.it.channel_id = 0

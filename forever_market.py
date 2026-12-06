@@ -64,6 +64,10 @@ def label(doc, locale='en_US'):
     return text.get(locale) if isinstance(text, dict) else text
 
 
+class CatalogMatches(list):
+    truncated = False
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -85,7 +89,7 @@ class Blizzard:
                 raise MarketError('원본 응답 크기 초과')
             return json.loads(raw), r.headers
 
-    def get(self, route, ns='dynamic-forever-kr', locale='en_US'):
+    def get(self, route, ns='dynamic-forever-kr', locale='en_US', *, params=None):
         if not self.client or not self.secret:
             raise MarketError('블리자드 API 환경 변수 미설정')
         for attempt in range(2):
@@ -95,7 +99,7 @@ class Blizzard:
                 self.token = info['access_token']
                 self.until = time.monotonic()+max(1,int(info['expires_in'])-60)
             try:
-                return self.request(API+route+'?'+urlencode({'namespace':ns,'locale':locale}), 'Bearer '+self.token)
+                return self.request(API+route+'?'+urlencode({**(params or {}),'namespace':ns,'locale':locale}), 'Bearer '+self.token)
             except urllib.error.HTTPError as exc:
                 if exc.code != 401 or attempt:
                     raise
@@ -129,6 +133,26 @@ class Blizzard:
         if not all(isinstance(d.get('auctions'),list) for d in (reg,com)):
             raise MarketError('일반/상품 매물 배열 누락')
         return max(stamps), normalize(reg['auctions'],com['auctions'])
+
+    def search_ko(self, query):
+        """One bounded Blizzard catalog request; no price data comes from this endpoint."""
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 100:
+            return []
+        doc, _ = self.get('/data/wow/search/item', 'static-forever-kr', 'ko_KR',
+                          params={'name.ko_KR':query.strip(), '_page':1, '_pageSize':50, 'orderby':'id'})
+        rows = doc.get('results')
+        if not isinstance(rows, list):
+            raise MarketError('한국어 품목 검색 결과 형식 오류')
+        out = CatalogMatches()
+        out.truncated = bool(doc.get('resultCountCapped') or doc.get('pageCount', 1) > 1 or len(rows) > 50)
+        for row in rows[:50]:
+            data = row.get('data') if isinstance(row, dict) else None
+            if not isinstance(data, dict):
+                continue
+            item_id, ko = data.get('id'), label(data, 'ko_KR')
+            if type(item_id) is int and 0 < item_id < 2**63 and isinstance(ko, str) and 0 < len(ko) <= 160:
+                out.append((item_id, ko))
+        return out
 
     def name(self, item):
         for ns in ('static-forever-kr','static-classic1x-kr'):

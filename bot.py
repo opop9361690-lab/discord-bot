@@ -225,6 +225,8 @@ class MyBot(commands.Bot):
         install_guild_applications(self, GUILD_ID, LOG_CHANNEL_ID, STREAMER_ROLE_ID)
         from market_board import install as install_market_board
         install_market_board(self, GUILD_ID)
+        from price_command import install as install_price_command
+        install_price_command(self, GUILD_ID)
 
         # 기존 등업 및 스트리머 인증 버튼 등록
         self.add_view(VerifyView())

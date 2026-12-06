@@ -3,7 +3,7 @@ import asyncio
 import os
 import time
 import unicodedata
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import aiohttp
 import discord
@@ -27,6 +27,30 @@ def slug(name):
     if len(clean) > 64 or len(parts) != 2 or not all(p.isalpha() for p in parts):
         raise LookupProblem('주 이름과 보조 이름을 띄어 쓴 전체 이름인지 확인해 주세요.')
     return quote('-'.join(parts), safe='-')
+
+
+ARMORY = 'https://worldofwarcraft.blizzard.com/ko-kr/forever/kr/armory'
+
+
+def armory_link(name, profile=None):
+    # Confirmed on the official KR search result: 겜 코 -> /character/겜-코.
+    # No API response URLs or arbitrary input are followed. API lookup already
+    # proved the registered full name when the optional surname is absent.
+    if profile is not None:
+        first, last = profile.get('name'), profile.get('surname')
+        if isinstance(first, str) and isinstance(last, str) and last.strip():
+            name = first.strip() + ' ' + last.strip()
+        try:
+            return '전투정보실에서 보기', ARMORY + '/character/' + slug(name)
+        except LookupProblem:
+            pass
+    return '전투정보실에서 검색', ARMORY + '?' + urlencode({'q': ' '.join(name.split())[:64]})
+
+
+def add_armory(view, name, profile=None):
+    label, url = armory_link(name, profile)
+    view.add_item(discord.ui.Button(label=label, style=discord.ButtonStyle.link, url=url))
+    return view
 
 
 class ForeverAPI:
@@ -55,14 +79,15 @@ class ForeverAPI:
             self._access = access
             return access
 
-    async def lookup(self, name, *, equipment=False):
-        url = API + slug(name) + ('/equipment' if equipment else '')
+    async def lookup(self, name, *, equipment=False, statistics=False):
+        section = 'equipment' if equipment else 'statistics' if statistics else ''
+        url = API + slug(name) + ('/' + section if section else '')
         try:
-            return await asyncio.wait_for(self._fetch(url, equipment), timeout=15)
+            return await asyncio.wait_for(self._fetch(url, section), timeout=15)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
             raise LookupProblem('블리자드 API에 지금 연결할 수 없습니다. 잠시 뒤 다시 시도해 주세요.') from exc
 
-    async def _fetch(self, url, equipment):
+    async def _fetch(self, url, section):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as http:
             for attempt in range(2):
                 token = await self._token(http)
@@ -73,15 +98,17 @@ class ForeverAPI:
                             self._expires = 0
                         continue
                     if response.status == 404:
-                        raise LookupProblem('블리자드에 공개된 장비 정보가 없습니다.' if equipment else
-                                            '한국 포에버에서 공개 프로필을 찾지 못했습니다. 전체 이름과 공개 여부를 확인해 주세요.')
+                        raise LookupProblem({'equipment': '블리자드에 공개된 장비 정보가 없습니다.',
+                                             'statistics': '블리자드에 공개된 능력치가 없습니다.'}.get(section,
+                                            '한국 포에버에서 공개 프로필을 찾지 못했습니다. 전체 이름과 공개 여부를 확인해 주세요.'))
                     if response.status == 429:
                         raise LookupProblem('블리자드 API 요청이 많습니다. 잠시 뒤 다시 시도해 주세요.')
                     if response.status != 200:
                         raise LookupProblem('블리자드 API에서 정보를 받지 못했습니다.')
                     data = await response.json()
-                    if not isinstance(data, dict) or not (isinstance(data.get('equipped_items'), list)
-                                                         if equipment else isinstance(data.get('name'), str)):
+                    if (not isinstance(data, dict)
+                            or (section == 'equipment' and not isinstance(data.get('equipped_items'), list))
+                            or (not section and not isinstance(data.get('name'), str))):
                         raise LookupProblem('블리자드 응답에 필요한 정보가 없습니다.')
                     return data
 
@@ -130,6 +157,102 @@ def equipment_embed(data):
     return embed
 
 
+def private_profile_details(profile):
+    fields = [('평균 아이템 레벨', profile.get('average_item_level')),
+              ('경험치', profile.get('experience')), ('업적 점수', profile.get('achievement_points'))]
+    return ' · '.join(f'{label}: {value:,}' for label, value in fields if type(value) is int and value >= 0)
+
+
+def statistics_embed(data):
+    embed = discord.Embed(title='내 캐릭터 능력치')
+    for key, label in [('health', '생명력'), ('power', '자원'), ('strength', '힘'), ('agility', '민첩성'),
+                       ('intellect', '지능'), ('stamina', '체력'), ('armor', '방어도')]:
+        value = data.get(key)
+        if isinstance(value, dict):
+            value = value.get('effective')
+        if type(value) is int and value >= 0:
+            if key == 'power':
+                label = text(data.get('power_type'), label)
+            embed.add_field(name=label, value=f'{value:,}')
+    if not embed.fields:
+        embed.description = '블리자드가 제공한 주요 능력치가 없습니다.'
+    return embed
+
+
+def detail_embed(item):
+    """A private tooltip. Only explicitly recognized fields from this equipped item."""
+    embed = discord.Embed(title=text(item.get('name'), '장비 상세'))
+    def field(label, value):
+        if value:
+            embed.add_field(name=label, value=value[:1024], inline=False)
+
+    def named(value):
+        return text(value, '', 100)
+
+    def display(obj):
+        if isinstance(obj, dict):
+            return text(obj.get('display_string'), '', 160)
+        return ''
+
+    def value_of(obj):
+        return obj.get('value') if isinstance(obj, dict) else None
+
+    def number(value):
+        return str(value) if type(value) is int and value >= 0 else ''
+
+    field('부위 · 품질 · 유형', ' · '.join(filter(None, (named(item.get(k)) for k in ('slot','quality','item_subclass')))))
+    field('아이템 레벨', number(value_of(item.get('level'))))
+    field('귀속', named(item.get('binding')))
+    field('방어도', number(value_of(item.get('armor'))))
+    stats = []
+    raw_stats = item.get('stats')
+    for stat in raw_stats[:12] if isinstance(raw_stats, list) else []:
+        if not isinstance(stat, dict):
+            continue
+        line = display(stat.get('display'))
+        if not line and named(stat.get('type')) and type(stat.get('value')) is int:
+            line = f'{named(stat["type"])} {stat["value"]:+d}'
+        if line:
+            stats.append(line)
+    field('능력치', '\n'.join(stats))
+    dura = item.get('durability')
+    if isinstance(dura, dict):
+        current, maximum = number(dura.get('value')), number(dura.get('max'))
+        if current and maximum:
+            field('내구도', f'{current}/{maximum}')
+    enchants = item.get('enchantments')
+    if isinstance(enchants, list):
+        field('마법부여', '\n'.join(filter(None, (display(v) for v in enchants[:5]))))
+    if not embed.fields:
+        embed.description = '블리자드가 제공한 추가 장비 정보가 없습니다.'
+    return embed
+
+
+class ItemDetails(discord.ui.View):
+    """Private, short-lived selection. No further lookup needed per click."""
+    def __init__(self, owner, items):
+        super().__init__(timeout=180)
+        self.owner = owner
+        self.items = [item for item in items if isinstance(item, dict)][:25]
+        if self.items:
+            select = discord.ui.Select(placeholder='장비를 선택해 상세 정보 보기', options=[
+                discord.SelectOption(label=text(item.get('name'), '이름 미제공')[:100],
+                                     description=text(item.get('slot'), '부위 미제공')[:100], value=str(i))
+                for i, item in enumerate(self.items)])
+            async def choose(it):
+                index = int(select.values[0])
+                await it.response.send_message(embed=detail_embed(self.items[index]), ephemeral=True,
+                                               allowed_mentions=discord.AllowedMentions.none())
+            select.callback = choose
+            self.add_item(select)
+
+    async def interaction_check(self, it):
+        if it.user.id == self.owner:
+            return True
+        await it.response.send_message('본인의 장비 조회에서만 사용할 수 있습니다.', ephemeral=True)
+        return False
+
+
 class EquipmentView(discord.ui.View):
     def __init__(self, owner, name, api):
         super().__init__(timeout=180)
@@ -146,7 +269,9 @@ class EquipmentView(discord.ui.View):
         await it.response.defer(ephemeral=True, thinking=True)
         try:
             data = await self.api.lookup(self.name, equipment=True)
-            await it.edit_original_response(embed=equipment_embed(data), allowed_mentions=discord.AllowedMentions.none())
+            details = ItemDetails(self.owner, data['equipped_items'])
+            await it.edit_original_response(embed=equipment_embed(data), view=details if details.items else None,
+                                            allowed_mentions=discord.AllowedMentions.none())
         except LookupProblem as exc:
             await it.edit_original_response(content=str(exc), allowed_mentions=discord.AllowedMentions.none())
 
@@ -160,6 +285,7 @@ class ShareableCharacterView(EquipmentView):
         self.card = discord.Embed(title=text(profile.get('name')),
                                   description=f'직업: {text(profile.get("character_class"))} · 레벨: {text(profile.get("level"))}')
         self.sharing = self.sent = False
+        add_armory(self, name, profile)
 
     async def interaction_check(self, it):
         if it.user.id == self.owner and (it.guild_id, it.channel_id) == (self.guild_id, self.channel_id):
@@ -205,6 +331,15 @@ class ShareableCharacterView(EquipmentView):
             await it.edit_original_response(content=message, allowed_mentions=mentions)
         finally:
             self.sharing = False
+
+    @discord.ui.button(label='능력치 보기', style=discord.ButtonStyle.secondary)
+    async def stats(self, it, button):
+        await it.response.defer(ephemeral=True, thinking=True)
+        try:
+            data = await self.api.lookup(self.name, statistics=True)
+            await it.edit_original_response(embed=statistics_embed(data), allowed_mentions=discord.AllowedMentions.none())
+        except LookupProblem as exc:
+            await it.edit_original_response(content=str(exc), allowed_mentions=discord.AllowedMentions.none())
 
     @discord.ui.button(label='이 채널에 공유', style=discord.ButtonStyle.primary)
     async def share(self, it, button):

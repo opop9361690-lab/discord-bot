@@ -7,7 +7,7 @@ from guild_tickets import Tickets, TicketView
 import discord
 from discord import app_commands
 
-from forever_character import ShareableCharacterView, ForeverAPI, LookupProblem, registered, summary
+from forever_character import ShareableCharacterView, ForeverAPI, LookupProblem, registered, summary, private_profile_details, add_armory
 
 
 CHANNEL_ID = 1572975822489526343  # 겜코 와우포에버 / ┆길드가입신청
@@ -133,10 +133,15 @@ class GuildApplications:
                     profile = await self.api.lookup(name)
                     result += '\n' + summary(profile, faction)
                     if not invite:
+                        extra = private_profile_details(profile)
+                        if extra:
+                            result += '\n' + extra
                         view = ShareableCharacterView(uid, name, self.api, it.guild_id, it.channel_id, profile)
                         result += '\n기본 공유: 캐릭터명·직업·레벨만 공개합니다. 장비는 ‘장비도 함께 공개’를 눌러야 포함됩니다.'
                 except LookupProblem as exc:
                     result += f'\nAPI 조회: {exc}'
+                    if not invite:
+                        view = add_armory(discord.ui.View(timeout=180), name)
                 if invite:
                     result += '\n신청자에게 전체 이름과 진영을 개별 확인한 뒤 게임 안에서 직접 초대해 주세요.'
         except LookupProblem as exc:

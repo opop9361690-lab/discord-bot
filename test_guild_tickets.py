@@ -85,6 +85,92 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
     def state(self, msg):
         return read_state(msg, 5, 10, 12)
 
+    def armory_api(self, **overrides):
+        self.feature.api = N(lookup=AsyncMock(return_value={
+            'name':'푸른', 'surname':'달빛', 'level':60,
+            'race':{'name':'언데드'}, 'character_class':{'name':'성기사'},
+            'guild':{'name':'길드별'}, 'equipped_item_level':72,
+            'equipment':'비공개 장비', 'last_login_timestamp':'공개하지 말 것', **overrides}))
+        return self.feature.api.lookup
+
+    async def test_private_application_includes_verified_character_without_inventory_or_invite(self):
+        lookup = self.armory_api()
+        ch, msg = await self.opened()
+        lookup.assert_awaited_once_with('푸른 달빛')
+        card = w.read_character_card(msg)
+        for value in ['레벨: 60', '직업: 성기사', '종족: 언데드', '현재 길드: 길드별', '착용 아이템 레벨: 72',
+                      '[전투정보실에서 보기](https://worldofwarcraft.blizzard.com/ko-kr/forever/kr/armory/character/']:
+            self.assertIn(value, card)
+        for secret in ['/ginvite','비공개 장비','공개하지 말 것']:
+            self.assertNotIn(secret, str(msg.embeds[0].to_dict()))
+        self.assertTrue(ch.send.await_args.kwargs['silent'])
+        self.assertEqual(ch.send.await_args.kwargs['allowed_mentions'].to_dict(), {'parse':[]})
+        self.assertEqual(self.state(msg).owner, self.user.id)
+        await self.tickets.action(self.interaction(self.user,ch.id,msg.id), invite=False)
+        self.tickets = w.Tickets(self.feature,12)
+        await self.tickets.action(self.interaction(self.first,ch.id,msg.id), invite=True)
+        self.assertEqual(w.read_character_card(msg), card)
+        self.assertEqual(self.state(msg).claimant,self.first.id)
+
+    async def test_legacy_reapply_upgrades_same_header_once_without_notification(self):
+        lookup = self.armory_api()
+        ch, msg = await self.opened()
+        original = self.state(msg)
+        msg.embeds = [make_embed(ch.id,10,original,read_profile(msg))]
+        expected_id = msg.id
+        self.tickets = w.Tickets(self.feature,12)
+        for _ in range(2):
+            it = self.interaction(self.user)
+            await self.tickets.open(it)
+            self.assertIn('<#101>',it.edit_original_response.await_args.kwargs['content'])
+        self.assertEqual(self.state(msg),original)
+        self.assertEqual(msg.id,expected_id)
+        self.assertEqual(lookup.await_count,2)
+        self.assertIn('직업: 성기사',w.read_character_card(msg))
+        msg.edit.assert_awaited_once()
+        self.assertEqual(msg.edit.await_args.kwargs['allowed_mentions'].to_dict(),{'parse':[]})
+        ch.send.assert_awaited_once()
+        self.guild.create_text_channel.assert_awaited_once()
+
+    async def test_profile_offline_or_absent_fields_never_block_intake_and_can_retry(self):
+        lookup = self.armory_api(level=None,guild={},equipped_item_level=False)
+        lookup.side_effect = w.LookupProblem('공개 프로필 없음')
+        ch,msg = await self.opened()
+        self.assertIn(w.NO_CHARACTER,w.read_character_card(msg))
+        self.assertIn('/armory?q=',w.read_character_card(msg))
+        self.assertNotIn('/armory/character/',w.read_character_card(msg))
+        lookup.side_effect = None
+        await self.tickets.open(self.interaction(self.user))
+        refreshed = w.read_character_card(msg)
+        for missing in ['레벨:', '착용 아이템 레벨:', '현재 길드:', w.NO_CHARACTER]:
+            self.assertNotIn(missing,refreshed)
+        self.assertIn('직업: 성기사',refreshed)
+        ch.send.assert_awaited_once()
+
+    async def test_legacy_refresh_edit_failure_keeps_existing_link(self):
+        ch,msg = await self.opened()
+        msg.embeds = [make_embed(ch.id,10,self.state(msg),('호드','푸른 달빛'))]
+        msg.edit.side_effect = OSError('failed')
+        self.armory_api()
+        it = self.interaction(self.user)
+        await self.tickets.open(it)
+        self.assertIn('<#101>',it.edit_original_response.await_args.kwargs['content'])
+        self.assertIsNone(w.read_character_card(msg))
+        ch.send.assert_awaited_once()
+        ch.delete.assert_not_awaited()
+
+    async def test_legacy_refresh_refuses_if_acl_changed_during_api(self):
+        ch,msg = await self.opened()
+        msg.embeds = [make_embed(ch.id,10,self.state(msg),('호드','푸른 달빛'))]
+        async def changed(name):
+            ch.overwrites[Member(77,'외부')] = discord.PermissionOverwrite(view_channel=True)
+            return {'name':'푸른','level':60}
+        self.armory_api().side_effect = changed
+        it = self.interaction(self.user)
+        await self.tickets.open(it)
+        self.assertEqual(it.edit_original_response.await_args.kwargs['content'],w.ERROR)
+        msg.edit.assert_not_awaited()
+
     async def test_racing_opens_and_restart_return_link_without_public_message(self):
         a, b = self.interaction(self.user), self.interaction(self.user)
         await asyncio.gather(self.tickets.open(a), self.tickets.open(b))

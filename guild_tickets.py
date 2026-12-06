@@ -9,15 +9,16 @@ from weakref import WeakValueDictionary
 import discord
 from discord.ext import tasks
 
-from forever_character import LookupProblem, registered, summary
+from forever_character import LookupProblem, armory_link, registered, summary, text
 from ticket_store import (TOPIC_PREFIX, claim, extend, make_embed, new_ticket,
-                          read_profile, read_state, ticket_topic)
+                          read_character_card, read_profile, read_state, ticket_topic)
 
 INVITE = 'wowguild:ticket:invite:v1'
 EXTEND = 'wowguild:ticket:extend:v1'
 NO_MENTIONS = discord.AllowedMentions.none()
 log = logging.getLogger(__name__)
 ERROR = '신청방을 안전하게 확인하지 못했습니다. 운영진에게 알려 주세요.'
+NO_CHARACTER = '공개 캐릭터 정보를 조회할 수 없습니다.'
 
 
 class Problem(Exception):
@@ -118,8 +119,40 @@ class Tickets:
                     return ch, msg, state
         raise Problem(ERROR)
 
-    async def _edit_header(self, msg, state, data):
-        await msg.edit(embed=make_embed(msg.channel.id, self.feature.guild_id, state, data),
+    async def _character_card(self, data):
+        """Ticket-local profile allowlist. No inventory, signup history or invite command."""
+        if not data:
+            return None
+        name = data[1]
+        profile = None
+        api = getattr(self.feature, 'api', None)
+        if api and command_name(name):
+            try:
+                profile = await api.lookup(name)
+            except (LookupProblem, OSError, asyncio.TimeoutError):
+                pass  # An absent profile or API outage must not prevent intake.
+        stats = []
+        if isinstance(profile, dict):
+            for key, label in [('level', '레벨'), ('character_class', '직업'), ('race', '종족'),
+                               ('guild', '현재 길드'), ('equipped_item_level', '착용 아이템 레벨')]:
+                value = profile.get(key)
+                if key in ('level', 'equipped_item_level'):
+                    if type(value) is not int or value < 0:
+                        continue
+                else:
+                    if isinstance(value, dict):
+                        value = value.get('name')
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                stats.append(f'{label}: {text(value)}')
+        label, url = armory_link(name, profile if isinstance(profile, dict) else None)
+        return (' · '.join(stats) or NO_CHARACTER) + f'\n[{label}]({url})'
+
+    async def _edit_header(self, msg, state, data, *, character=None):
+        if character is None:
+            character = read_character_card(msg)
+        await msg.edit(embed=make_embed(msg.channel.id, self.feature.guild_id, state, data,
+                                        character=character),
                        allowed_mentions=NO_MENTIONS)
 
     async def open(self, it):
@@ -197,10 +230,29 @@ class Tickets:
             async with self._lock('channel', cid):
                 # A candidate disappearing/inaccessible during verification is not
                 # evidence that it is safe to create a replacement on this click.
-                fresh, _, state = await self._header(guild, cid)
+                fresh, msg, state = await self._header(guild, cid)
                 if state.owner != uid:
                     raise Problem(ERROR)
                 if state.expires > int(time.time()):
+                    # Upgrade only this applicant's verified original, never a lookalike.
+                    old = read_character_card(msg)
+                    if not old or old.startswith(NO_CHARACTER):
+                        data = read_profile(msg)
+                        if not data:
+                            try:
+                                data = await self.feature.signup(it, uid)
+                            except LookupProblem:
+                                data = None
+                        character = await self._character_card(data)
+                        if character and character != old:
+                            # Recheck ACLs, marker and expiry after the network lookup.
+                            fresh, current, latest = await self._header(guild, cid)
+                            if current.id != msg.id or latest.owner != uid or latest.expires <= int(time.time()):
+                                raise Problem(ERROR)
+                            try:
+                                await self._edit_header(current, latest, data, character=character)
+                            except (discord.HTTPException, OSError, asyncio.TimeoutError):
+                                return f'이미 열려 있는 내 신청방: <#{fresh.id}> (캐릭터 정보 갱신 실패)'
                     return f'이미 열려 있는 내 신청방: <#{fresh.id}>'
                 # Do not re-provision until the verified old channel is actually gone.
                 await fresh.delete(reason='만료된 길드 신청방 재신청')
@@ -216,6 +268,7 @@ class Tickets:
         except LookupProblem:
             # A missing/unavailable signup log should not prevent private conversation.
             data = None
+        character = await self._character_card(data)
         access = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
         overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
                       it.user: access, role: access,
@@ -231,7 +284,7 @@ class Tickets:
             raise Problem(ERROR)
         state = new_ticket(uid, int(ch.created_at.timestamp()))
         await ch.send(content='길드 가입 신청이 접수됐습니다. 이 방에서 스트리머와 대화해 주세요.',
-                      embed=make_embed(ch.id, guild.id, state, data), view=TicketView(self),
+                      embed=make_embed(ch.id, guild.id, state, data, character=character), view=TicketView(self),
                       silent=True, allowed_mentions=NO_MENTIONS)
         return f'내 비공개 길드 신청방: <#{ch.id}>'
 

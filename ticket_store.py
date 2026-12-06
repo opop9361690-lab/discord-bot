@@ -115,8 +115,21 @@ def _link(guild_id: int, channel_id: int) -> str:
     return f'https://discord.com/channels/{guild_id}/{channel_id}#ticket-v1='
 
 
+CHARACTER_FIELD = '블리자드 캐릭터 정보'
+
+
+def read_character_card(message):
+    """Presentation only; use only after verifying the original control message."""
+    embeds = getattr(message, 'embeds', ())
+    if len(embeds) == 1:
+        values = [f.value for f in embeds[0].fields if f.name == CHARACTER_FIELD]
+        if len(values) == 1 and isinstance(values[0], str) and 0 < len(values[0]) <= 1024:
+            return values[0]
+    return None
+
+
 def make_embed(channel_id: int, guild_id: int, ticket: Ticket,
-               data: tuple[str, str] | None = None) -> discord.Embed:
+               data: tuple[str, str] | None = None, *, character: str | None = None) -> discord.Embed:
     """Build or replace the single control embed; data is (faction, full name)."""
     if not _snowflake(channel_id) or not _snowflake(guild_id):
         raise ValueError('invalid ticket location')
@@ -133,6 +146,8 @@ def make_embed(channel_id: int, guild_id: int, ticket: Ticket,
     if profile:
         embed.add_field(name='진영', value=profile[0])
         embed.add_field(name='캐릭터명', value=profile[1])
+        if character:
+            embed.add_field(name=CHARACTER_FIELD, value=character, inline=False)
     else:
         embed.add_field(name='신청 캐릭터', value='등업 정보 확인 필요', inline=False)
     embed.add_field(name='삭제 예정', value=f'<t:{ticket.expires}:F> (<t:{ticket.expires}:R>)', inline=False)

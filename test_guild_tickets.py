@@ -30,12 +30,26 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.cat.permissions_for.return_value = discord.Permissions.all()
         self.channels = {12:self.cat}
         self.server_messages = {}
-        self.guild.fetch_channels = AsyncMock(side_effect=lambda: list(self.channels.values()))
-        self.guild.fetch_channel = AsyncMock(side_effect=self.channels.__getitem__)
+        self.extra_rows = []
+        self.http = N(get_all_guild_channels=AsyncMock(side_effect=self.raw_channels))
+        self.guild._state = N(http=self.http)
+        self.guild.fetch_channel = AsyncMock(side_effect=self.fetch_channel)
         self.guild.create_text_channel = AsyncMock(side_effect=self.create)
         self.feature = N(bot=N(user=self.guild.me, get_guild=lambda _: self.guild),
                          guild_id=10, role_id=8, signup=AsyncMock(return_value=('호드', '푸른 달빛')))
         self.tickets = w.Tickets(self.feature, 12)
+
+    def raw_channels(self, gid):
+        self.assertEqual(gid, self.guild.id)
+        return self.extra_rows + [
+            {'id': str(c.id), 'type': 4} if c is self.cat else
+            {'id': str(c.id), 'type': c.type.value, 'parent_id': str(c.category_id), 'topic': c.topic}
+            for c in self.channels.values()]
+
+    def fetch_channel(self, cid):
+        if cid not in self.channels:
+            raise discord.NotFound(N(status=404, reason='Not Found'), 'unknown channel')
+        return self.channels[cid]
 
     def interaction(self, user, cid=98, mid=None):
         return N(user=user, guild_id=10, guild=self.guild, channel_id=cid,
@@ -237,6 +251,86 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             await self.tickets.ready()
             await self.tickets.ready()
             start.assert_called_once()
+
+    async def test_type20_actual_discord_parser_and_real_ticket_workflow(self):
+        self.extra_rows = [
+            {'id':'500', 'type':20, 'parent_id':'12', 'topic':ticket_topic(23)},
+            {'id':'501', 'type':0, 'parent_id':'99', 'topic':ticket_topic(23)},
+            {'id':'502', 'type':0, 'parent_id':'12', 'topic':'unrelated'}]
+        # Reproduce the exact production failure with discord.py's own decoder.
+        with self.assertRaisesRegex(discord.InvalidData, 'Unknown channel type 20'):
+            await discord.Guild.fetch_channels(self.guild)
+        a, b = self.interaction(self.user), self.interaction(self.user)
+        await self.tickets.open(a)
+        self.tickets = w.Tickets(self.feature, 12)
+        await self.tickets.open(b)
+        self.assertIn('내 비공개 길드 신청방: <#101>', a.edit_original_response.await_args.kwargs['content'])
+        self.assertIn('이미 열려 있는 내 신청방: <#101>', b.edit_original_response.await_args.kwargs['content'])
+        self.guild.create_text_channel.assert_awaited_once()
+        ch, msg = self.channels[101], self.server_messages[101]
+        self.assertTrue(ch.send.await_args.kwargs['silent'])
+        self.assertEqual(ch.send.await_args.kwargs['allowed_mentions'].to_dict(), {'parse': []})
+        self.now.return_value = self.state(msg).expires
+        await self.tickets.sweep()
+        ch.delete.assert_awaited_once()
+        self.assertTrue(all(call.args[0] in (12,101) for call in self.guild.fetch_channel.await_args_list))
+
+    async def test_failed_inventory_closes_privately_without_create_or_expiry(self):
+        ch, msg = await self.opened()
+        self.now.return_value = self.state(msg).expires
+        self.http.get_all_guild_channels.side_effect = discord.Forbidden(N(status=403, reason='Forbidden'),'denied')
+        it = self.interaction(self.user)
+        with self.assertLogs(w.log, level='ERROR'):
+            await self.tickets.open(it)
+            await self.tickets.sweep()
+        it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        self.assertEqual(it.edit_original_response.await_args.kwargs['content'], w.ERROR)
+        self.guild.create_text_channel.assert_awaited_once()
+        ch.delete.assert_not_awaited()
+
+    async def test_bad_inventory_and_unreadable_candidate_fail_closed(self):
+        cat = {'id':'12', 'type':4}
+        for rows in (None, [], [cat,cat], [{'id':'55'}], [{'id':'bad','type':0,'parent_id':'12','topic':ticket_topic(23)}],
+                     [{'id':'55','type':0,'topic':ticket_topic(23)}],
+                     [cat,{'id':'55','type':0,'parent_id':'abc','topic':ticket_topic(23)}],
+                     [cat,{'id':'55','type':0,'parent_id':'12','topic':ticket_topic(23)}]):
+            self.http.get_all_guild_channels.side_effect = None
+            self.http.get_all_guild_channels.return_value = rows
+            it = self.interaction(self.user)
+            with self.assertLogs(w.log, level='ERROR'):
+                await self.tickets.open(it)
+            self.assertEqual(it.edit_original_response.await_args.kwargs['content'],w.ERROR)
+        self.guild.create_text_channel.assert_not_awaited()
+
+    async def test_ambiguous_owner_is_not_reprovisioned_or_deleted(self):
+        ch, msg = await self.opened()
+        self.now.return_value = self.state(msg).expires
+        self.extra_rows = [{'id':'199', 'type':0, 'parent_id':'12', 'topic':ticket_topic(23)}]
+        it = self.interaction(self.user)
+        await self.tickets.open(it)
+        self.assertEqual(it.edit_original_response.await_args.kwargs['content'], w.ERROR)
+        with self.assertLogs(w.log, level='WARNING'):
+            await self.tickets.sweep()
+        self.guild.create_text_channel.assert_awaited_once()
+        ch.delete.assert_not_awaited()
+
+    async def test_invalid_target_data_is_handled_on_open_action_and_sweep(self):
+        ch, msg = await self.opened()
+        self.now.return_value = self.state(msg).expires
+        self.guild.fetch_channel.side_effect = lambda cid: self.cat if cid == 12 else self.bad_target()
+        a, b = self.interaction(self.user), self.interaction(self.user, ch.id, msg.id)
+        with self.assertLogs(w.log, level='ERROR'):
+            await self.tickets.open(a)
+            await self.tickets.action(b, invite=False)
+            await self.tickets.sweep()
+        for it in (a,b):
+            self.assertEqual(it.edit_original_response.await_args.kwargs['content'], w.ERROR)
+        ch.delete.assert_not_awaited()
+        self.guild.create_text_channel.assert_awaited_once()
+
+    @staticmethod
+    def bad_target():
+        raise discord.InvalidData('unreadable candidate')
 
     def test_name_safety(self):
         self.assertEqual(w.channel_name('!!!', 23), '길드신청-23')

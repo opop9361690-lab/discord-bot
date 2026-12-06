@@ -245,6 +245,7 @@ async def run(bot, guild_id, channel_id):
             try:
                 if market is None:
                     market = await asyncio.to_thread(make_service)
+                    bot._kr_pvp_horde_market = market  # share verified mapping, freshness and cache with /시세
                 failed = False
                 try:
                     await market.refresh()

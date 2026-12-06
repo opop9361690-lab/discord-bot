@@ -62,6 +62,16 @@ class Api(unittest.IsolatedAsyncioTestCase):
             await self.api.lookup('Test Mage')
         self.assertEqual(self.http.post.call_count, 2)
 
+    async def test_statistics_uses_existing_auth_and_no_equipment_fallback(self):
+        self.http.get.return_value = self.reply(200, {'health': 2301, 'strength': {'effective': 49}})
+        self.assertEqual((await self.api.lookup('Test Mage', statistics=True))['health'], 2301)
+        args, kwargs = self.http.get.call_args
+        self.assertEqual(args[0], f.API + 'test-mage/statistics')
+        self.assertEqual(kwargs['params'], f.PARAMS)
+        self.http.get.return_value = self.reply(404, {})
+        with self.assertRaisesRegex(f.LookupProblem, '능력치'):
+            await self.api.lookup('Test Mage', statistics=True)
+
     async def test_missing_env_no_http(self):
         with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(f.LookupProblem, '설정되지'):
             await self.api.lookup('Test Mage')
@@ -258,6 +268,74 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         await self.feature.mine(self.it)
         self.assertIn('권한', self.it.edit_original_response.await_args.kwargs['content'])
         self.feature.api.lookup.assert_not_awaited()
+
+    def test_official_link_uses_kr_and_only_verified_character_or_search(self):
+        from urllib.parse import parse_qs, urlsplit
+        base = 'https://worldofwarcraft.blizzard.com/ko-kr/forever/kr/armory'
+        label, url = f.armory_link('다른 이름', {'name':'겜', 'surname':'코'})
+        self.assertEqual((label,unquote(url)), ('전투정보실에서 보기', base+'/character/겜-코'))
+        self.assertEqual(f.armory_link('Asha Moon', {'name':'Asha'})[1], base+'/character/asha-moon')
+        for s in ('겜 코','Bad &foo=bar','https://other.invalid/path'):
+            label, url = f.armory_link(s)
+            self.assertEqual(label, '전투정보실에서 검색')
+            self.assertEqual(urlsplit(url).hostname,'worldofwarcraft.blizzard.com')
+            self.assertEqual(parse_qs(urlsplit(url).query), {'q':[s]})
+        self.assertEqual(f.armory_link('겜 코', {'name':'https://invalid','surname':'x'})[0], '전투정보실에서 검색')
+
+    async def test_owner_stats_only_on_click_and_public_card_remains_small(self):
+        view = await self.prepare_share()
+        self.feature.api.lookup.assert_awaited_once()
+        self.feature.api.lookup.return_value = {'health':2625,'power':0,'power_type':{'name':'분노'},
+            'strength':{'base':4,'effective':90},'armor':{'base':999},'stamina':False,'hidden':'노출금지'}
+        await view.stats.callback(self.it)
+        self.feature.api.lookup.assert_awaited_with('아샤 달빛', statistics=True)
+        self.it.response.defer.assert_awaited_with(ephemeral=True,thinking=True)
+        fields = {v.name:v.value for v in self.it.edit_original_response.await_args.kwargs['embed'].fields}
+        self.assertEqual(fields, {'생명력':'2,625','분노':'0','힘':'90'})
+        self.assertIn('없습니다', f.statistics_embed({}).description)
+        self.assertEqual(set(view.card.to_dict())-{'type','flags'}, {'title','description'})
+        self.it.channel.send.assert_not_awaited()
+
+    def test_profile_optional_stats_do_not_make_up_values(self):
+        self.assertEqual(f.private_profile_details({'experience':False}), '')
+        self.assertEqual(f.private_profile_details({'experience':0,'average_item_level':48}),
+                         '평균 아이템 레벨: 48 · 경험치: 0')
+
+    async def test_gear_picker_private_scoped_and_does_not_refetch(self):
+        view = await self.prepare_share()
+        gear = {'name':'시험 장갑','slot':{'name':'손'},'quality':{'name':'희귀'},'armor':{'value':25},
+                'stats':[{'display':{'display_string':'체력 +7'}},{'type':{'name':'힘'},'value':9}],
+                'durability':{'value':0,'max':65}, 'enchantments':[{'display_string':'민첩 +5'}],
+                'hidden':'절대노출금지'}
+        self.feature.api.lookup.return_value = {'equipped_items':[{},gear]}
+        await view.show.callback(self.it)
+        picker = self.it.edit_original_response.await_args.kwargs['view']
+        self.assertTrue(await picker.interaction_check(self.it))
+        self.assertFalse(await picker.interaction_check(N(user=N(id=2),response=AsyncMock())))
+        select = picker.children[0]
+        self.assertEqual(select.options[1].label,'시험 장갑')
+        select._values = ['1']  # Discord select interaction fixture
+        before = self.feature.api.lookup.await_count
+        await select.callback(self.it)
+        args = self.it.response.send_message.await_args.kwargs
+        self.assertTrue(args['ephemeral'])
+        self.assertEqual(args['allowed_mentions'].to_dict(),{'parse':[]})
+        rendered = str(args['embed'].to_dict()); self.assertNotIn('절대노출금지', rendered)
+        for value in ['희귀','체력 +7','힘 +9','0/65','민첩 +5','25']:
+            self.assertIn(value,rendered)
+        self.assertEqual(self.feature.api.lookup.await_count,before)
+        self.it.channel.send.assert_not_awaited()
+        self.assertIn('없습니다',f.detail_embed({}).description)
+        self.assertFalse(f.ItemDetails(1,[]).children)
+        self.assertLessEqual(len(f.ItemDetails(1,[gear]*40).children[0].options),25)
+
+    async def test_missing_profile_private_search_only(self):
+        self.feature.api.lookup.side_effect = f.LookupProblem('프로필을 찾지 못했습니다.')
+        await self.feature.mine(self.it)
+        out = self.it.edit_original_response.await_args.kwargs
+        self.assertEqual([b.label for b in out['view'].children], ['전투정보실에서 검색'])
+        self.assertIn('/armory?q=', out['view'].children[0].url)
+        self.assertTrue(self.it.response.defer.await_args.kwargs['ephemeral'])
 
     def test_bad_record_cannot_break_copy_block(self):
         self.assertEqual(f.registered(('호드', '```\n@everyone')).count('```'), 2)

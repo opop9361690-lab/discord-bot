@@ -131,30 +131,79 @@ class Tickets:
                 result = await self._open(it)
         except (Problem, LookupProblem) as exc:
             result = str(exc)
-        except (discord.HTTPException, OSError, asyncio.TimeoutError):
+        except (discord.HTTPException, discord.InvalidData, OSError, asyncio.TimeoutError):
             log.exception('비공개 길드 신청방 생성 또는 확인 실패')
             result = ERROR
         await it.edit_original_response(content=result, allowed_mentions=NO_MENTIONS)
 
+    async def _ticket_index(self, guild):
+        # Same authoritative, rate-limited REST request used by Guild.fetch_channels,
+        # but do not ask discord.py to instantiate *every* channel. A new unrelated
+        # Discord channel type (e.g. 20) otherwise aborts the whole inventory.
+        # The index only identifies candidates; it is never proof for reuse/deletion.
+        rows = await guild._state.http.get_all_guild_channels(guild.id)
+        if not isinstance(rows, list):
+            raise discord.InvalidData('Invalid guild channel list')
+        index = {}
+        categories = 0
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get('type')) is not int:
+                raise discord.InvalidData('Invalid guild channel row')
+            if str(row.get('id')) == str(self.category_id):
+                if row['type'] != discord.ChannelType.category.value:
+                    raise discord.InvalidData('Invalid ticket category type')
+                categories += 1
+            if row['type'] != discord.ChannelType.text.value:
+                continue
+            topic = row.get('topic')
+            if topic is not None and not isinstance(topic, str):
+                raise discord.InvalidData('Invalid text channel topic')
+            if not topic or not topic.startswith(TOPIC_PREFIX):
+                continue
+            if 'parent_id' not in row:
+                raise discord.InvalidData('Missing ticket candidate category')
+            parent = row['parent_id']
+            if parent is None:  # explicit top-level channel
+                continue
+            if self._snowflake(parent) != self.category_id:
+                continue
+            index.setdefault(topic, []).append(self._snowflake(row.get('id')))
+        if categories != 1:
+            raise discord.InvalidData('Ticket category absent or ambiguous in inventory')
+        return index
+
+    @staticmethod
+    def _snowflake(value):
+        text = str(value)
+        if not (text.isascii() and text.isdigit() and len(text) <= 20 and 0 < int(text) < 2**64):
+            raise discord.InvalidData('Invalid ticket inventory ID')
+        return int(text)
+
     async def _open(self, it):
         guild, uid = it.guild, it.user.id
-        channels = await guild.fetch_channels()
-        category = next((c for c in channels if c.id == self.category_id), None)
-        if not isinstance(category, discord.CategoryChannel) or category.guild.id != self.feature.guild_id:
+        index = await self._ticket_index(guild)
+        try:
+            category = await guild.fetch_channel(self.category_id)
+        except discord.NotFound:
+            raise Problem('지정된 신청방 카테고리를 찾지 못했습니다. 운영진에게 알려 주세요.') from None
+        if (not isinstance(category, discord.CategoryChannel) or category.id != self.category_id
+                or category.guild.id != self.feature.guild_id):
             raise Problem('지정된 신청방 카테고리를 찾지 못했습니다. 운영진에게 알려 주세요.')
-        for ch in channels:
-            if self._scope(ch) and ch.topic == ticket_topic(uid):
-                async with self._lock('channel', ch.id):
-                    try:
-                        fresh, _, state = await self._header(guild, ch.id)
-                    except discord.NotFound:
-                        continue
-                    if state.owner != uid:
-                        raise Problem(ERROR)
-                    if state.expires > int(time.time()):
-                        return f'이미 열려 있는 내 신청방: <#{fresh.id}>'
-                    # Do not re-provision until the verified old channel is actually gone.
-                    await fresh.delete(reason='만료된 길드 신청방 재신청')
+        candidates = index.get(ticket_topic(uid), [])
+        if len(candidates) > 1:
+            raise Problem(ERROR)
+        if candidates:
+            cid = candidates[0]
+            async with self._lock('channel', cid):
+                # A candidate disappearing/inaccessible during verification is not
+                # evidence that it is safe to create a replacement on this click.
+                fresh, _, state = await self._header(guild, cid)
+                if state.owner != uid:
+                    raise Problem(ERROR)
+                if state.expires > int(time.time()):
+                    return f'이미 열려 있는 내 신청방: <#{fresh.id}>'
+                # Do not re-provision until the verified old channel is actually gone.
+                await fresh.delete(reason='만료된 길드 신청방 재신청')
         role = guild.get_role(self.feature.role_id)
         if not role or role.id == guild.id or not guild.me:
             raise Problem('스트리머 역할 또는 봇 계정을 확인할 수 없습니다. 운영진에게 알려 주세요.')
@@ -214,7 +263,7 @@ class Tickets:
                 result = f'24시간 연장했습니다. 새 만료 시각: <t:{updated.expires}:F>'
         except (Problem, LookupProblem) as exc:
             result = str(exc)
-        except (discord.HTTPException, OSError, asyncio.TimeoutError):
+        except (discord.HTTPException, discord.InvalidData, OSError, asyncio.TimeoutError):
             log.exception('길드 신청 버튼 처리 실패')
             result = ERROR
         await it.edit_original_response(content=result, allowed_mentions=NO_MENTIONS)
@@ -267,19 +316,21 @@ class Tickets:
         if not guild or not self.feature.bot.user:
             return
         try:
-            channels = await guild.fetch_channels()
-        except (discord.HTTPException, OSError, asyncio.TimeoutError):
+            index = await self._ticket_index(guild)
+        except (discord.HTTPException, discord.InvalidData, OSError, asyncio.TimeoutError):
             log.exception('길드 신청방 목록 조회 실패')
             return
-        for candidate in channels:
-            if not self._scope(candidate):
+        for candidates in index.values():
+            if len(candidates) != 1:
+                log.warning('동일 소유자의 신청방 후보가 중복되어 만료 확인 생략')
                 continue
+            cid = candidates[0]
             try:
-                async with self._lock('channel', candidate.id):
-                    ch, _, state = await self._header(guild, candidate.id)
+                async with self._lock('channel', cid):
+                    ch, _, state = await self._header(guild, cid)
                     if state.expires <= int(time.time()):
                         await ch.delete(reason='길드 신청방 보관 기한 만료')
             except (Problem, discord.NotFound):
                 continue
-            except (discord.HTTPException, OSError, asyncio.TimeoutError):
-                log.exception('길드 신청방 만료 확인 실패: %s', candidate.id)
+            except (discord.HTTPException, discord.InvalidData, OSError, asyncio.TimeoutError):
+                log.exception('길드 신청방 만료 확인 실패: %s', cid)

@@ -7,7 +7,7 @@ from guild_tickets import Tickets, TicketView
 import discord
 from discord import app_commands
 
-from forever_character import EquipmentView, ForeverAPI, LookupProblem, registered, summary
+from forever_character import ShareableCharacterView, ForeverAPI, LookupProblem, registered, summary
 
 
 CHANNEL_ID = 1572975822489526343  # 겜코 와우포에버 / ┆길드가입신청
@@ -130,9 +130,11 @@ class GuildApplications:
                 faction, name = data
                 result = registered(data)
                 try:
-                    result += '\n' + summary(await self.api.lookup(name), faction)
+                    profile = await self.api.lookup(name)
+                    result += '\n' + summary(profile, faction)
                     if not invite:
-                        view = EquipmentView(uid, name, self.api)
+                        view = ShareableCharacterView(uid, name, self.api, it.guild_id, it.channel_id, profile)
+                        result += '\n기본 공유: 캐릭터명·직업·레벨만 공개합니다. 장비는 ‘장비도 함께 공개’를 눌러야 포함됩니다.'
                 except LookupProblem as exc:
                     result += f'\nAPI 조회: {exc}'
                 if invite:
@@ -167,7 +169,7 @@ def install(bot, guild_id, log_id, role_id):
     bot.add_listener(feature.tickets.ready, 'on_ready')
     bot.add_listener(feature.ensure_panel, 'on_ready')
 
-    @bot.tree.command(name='내캐릭터', description='내 등업 기록에 등록한 한국 포에버 캐릭터와 장비를 나만 봅니다.')
+    @bot.tree.command(name='내캐릭터', description='내 캐릭터와 장비를 비공개로 조회하고, 원하면 이 채널에 공유합니다.')
     @app_commands.guild_only()
     async def my_character(interaction: discord.Interaction):
         await feature.mine(interaction)

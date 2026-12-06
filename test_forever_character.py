@@ -119,6 +119,108 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         self.assertIn('머리: 모자 · 47', self.it.edit_original_response.await_args.kwargs['embed'].description)
         self.feature.api.lookup.assert_awaited_with('아샤 달빛', equipment=True)
 
+
+    async def prepare_share(self):
+        self.it.channel = N(send=AsyncMock())
+        self.it.permissions = N(view_channel=True, send_messages=True, send_messages_in_threads=False)
+        self.feature.api.lookup.return_value = {'name': 'API캐릭터', 'character_class': {'name':'마법사'}, 'level': 60,
+                                                'faction': {'type':'HORDE'}, 'guild':{'name':'비밀길드'},
+                                                'equipped_items':[{'name':'비밀장비'}], 'private':'비공개정보'}
+        await self.feature.mine(self.it)
+        return self.it.edit_original_response.await_args.kwargs['view']
+
+    async def test_public_default_allowlist_and_one_post_across_buttons(self):
+        view = await self.prepare_share()
+        await view.share.callback(self.it)
+        sent = self.it.channel.send.await_args.kwargs
+        self.assertEqual(set(sent), {'embeds','silent','allowed_mentions'})
+        self.assertTrue(sent['silent'])
+        self.assertEqual(sent['allowed_mentions'].to_dict(), {'parse':[]})
+        self.assertEqual(len(sent['embeds']),1)
+        embed = sent['embeds'][0]
+        self.assertEqual((embed.title,embed.description), ('API캐릭터','직업: 마법사 · 레벨: 60'))
+        self.assertEqual(set(embed.to_dict()) - {'flags','type'}, {'title','description'})
+        self.feature.api.lookup.assert_awaited_once()
+        await view.share_gear.callback(self.it)
+        self.it.channel.send.assert_awaited_once()
+        self.feature.api.lookup.assert_awaited_once()
+        self.assertTrue(self.it.response.send_message.await_args.kwargs['ephemeral'])
+
+    async def test_explicit_gear_only_and_ephemeral_preview_never_leaks(self):
+        view = await self.prepare_share()
+        self.feature.api.lookup.return_value = {'equipped_items':[{'slot':{'name':'머리'},'name':'@everyone 모자',
+            'level':{'value':42}, 'private':'삭제대상'}], 'guild':'비밀길드'}
+        await view.share_gear.callback(self.it)
+        parts = self.it.channel.send.await_args.kwargs['embeds']
+        self.assertEqual(len(parts), 2)
+        self.assertIn('모자',parts[1].description)
+        for secret in ('@everyone','삭제대상','비밀길드','등업','아샤 달빛','비공개정보'):
+            self.assertNotIn(secret, str([e.to_dict() for e in parts]))
+        self.feature.api.lookup.assert_awaited_with('아샤 달빛',equipment=True)
+        self.it.response.defer.assert_awaited_with(ephemeral=True,thinking=True)
+
+    async def test_wrong_actor_wrong_destination_and_readonly_do_not_publish(self):
+        view = await self.prepare_share()
+        for user, guild, channel, writable in [(2,99,g.CHANNEL_ID,True),(1,10,g.CHANNEL_ID,True),
+                                                (1,99,0,True),(1,99,g.CHANNEL_ID,False)]:
+            self.it.user.id,self.it.guild_id,self.it.channel_id=user,guild,channel
+            self.it.permissions.send_messages=writable
+            await view.share.callback(self.it)
+            self.assertTrue(self.it.response.send_message.await_args.kwargs['ephemeral'])
+        self.it.channel.send.assert_not_awaited()
+        self.feature.api.lookup.assert_awaited_once()
+
+
+    async def test_threads_respect_thread_specific_permission_and_closed_state(self):
+        view = await self.prepare_share()
+        self.it.channel = MagicMock(spec=discord.Thread)
+        self.it.channel.send = AsyncMock()
+        self.it.permissions.send_messages = True
+        for allowed, archived, locked in ((False,False,False),(True,True,False),(True,False,True)):
+            self.it.permissions.send_messages_in_threads = allowed
+            self.it.channel.archived, self.it.channel.locked = archived, locked
+            await view.share.callback(self.it)
+            self.it.channel.send.assert_not_awaited()
+            self.assertTrue(self.it.response.send_message.await_args.kwargs['ephemeral'])
+        self.it.permissions.send_messages = False
+        self.it.permissions.send_messages_in_threads = True
+        self.it.channel.archived = self.it.channel.locked = False
+        await view.share.callback(self.it)
+        self.it.channel.send.assert_awaited_once()
+
+    async def test_equipment_fetch_failure_no_partial_post_and_retry(self):
+        view = await self.prepare_share()
+        self.feature.api.lookup.side_effect = f.LookupProblem('장비를 확인할 수 없습니다.')
+        await view.share_gear.callback(self.it)
+        self.it.channel.send.assert_not_awaited()
+        self.assertIn('공유하지 않았습니다',self.it.edit_original_response.await_args.kwargs['content'])
+        await view.share.callback(self.it)
+        self.it.channel.send.assert_awaited_once()
+
+    async def test_double_click_during_send_and_uncertain_failure_dont_duplicate(self):
+        view = await self.prepare_share()
+        started,finish=asyncio.Event(),asyncio.Event()
+        async def slow_send(**kwargs):
+            started.set(); await finish.wait(); raise asyncio.TimeoutError()
+        self.it.channel.send.side_effect=slow_send
+        task=asyncio.create_task(view.share.callback(self.it))
+        await asyncio.wait_for(started.wait(),1)
+        await view.share_gear.callback(self.it)
+        finish.set(); await task
+        self.assertIn('전송 여부', self.it.edit_original_response.await_args.kwargs['content'])
+        await view.share.callback(self.it)
+        self.it.channel.send.assert_awaited_once()
+
+    async def test_rejected_post_retry_and_invite_never_gets_share_controls(self):
+        view = await self.prepare_share()
+        self.it.channel.send.side_effect = discord.Forbidden(N(status=403, reason='Forbidden'),'deny')
+        await view.share.callback(self.it)
+        self.it.channel.send.side_effect = None
+        await view.share.callback(self.it)
+        self.assertEqual(self.it.channel.send.await_count,2)
+        await self.feature.character_info(self.it,1,invite=True)
+        self.assertIsNone(self.it.edit_original_response.await_args.kwargs['view'])
+
     async def test_dm_or_wrong_guild_denied_before_lookup(self):
         self.feature.signup = AsyncMock()
         for guild_id in (None, 123):

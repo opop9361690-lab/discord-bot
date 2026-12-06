@@ -149,3 +149,67 @@ class EquipmentView(discord.ui.View):
             await it.edit_original_response(embed=equipment_embed(data), allowed_mentions=discord.AllowedMentions.none())
         except LookupProblem as exc:
             await it.edit_original_response(content=str(exc), allowed_mentions=discord.AllowedMentions.none())
+
+
+class ShareableCharacterView(EquipmentView):
+    """Only the invoking member can deliberately publish to the originating channel."""
+    def __init__(self, owner, name, api, guild_id, channel_id, profile):
+        super().__init__(owner, name, api)
+        self.guild_id, self.channel_id = guild_id, channel_id
+        # Never copy the private response, registration record, or full API payload.
+        self.card = discord.Embed(title=text(profile.get('name')),
+                                  description=f'직업: {text(profile.get("character_class"))} · 레벨: {text(profile.get("level"))}')
+        self.sharing = self.sent = False
+
+    async def interaction_check(self, it):
+        if it.user.id == self.owner and (it.guild_id, it.channel_id) == (self.guild_id, self.channel_id):
+            return True
+        await it.response.send_message('명령을 실행한 본인만 원래 채널에서 사용할 수 있습니다.', ephemeral=True)
+        return False
+
+    async def publish(self, it, *, include_gear):
+        if not await self.interaction_check(it):
+            return
+        # Don't borrow the bot's privileges to publish into a read-only channel.
+        channel = it.channel
+        is_thread = isinstance(channel, discord.Thread)
+        writable = it.permissions.send_messages_in_threads if is_thread else it.permissions.send_messages
+        if (channel is None or not it.permissions.view_channel or not writable
+                or (is_thread and (channel.archived or channel.locked))):
+            return await it.response.send_message('메시지를 보낼 수 있는 채널에서 다시 조회해 주세요.', ephemeral=True)
+        if self.sharing or self.sent:
+            return await it.response.send_message('이미 공유했거나 전송 중인 카드입니다.', ephemeral=True)
+        self.sharing = True  # No await between checking and claiming this card.
+        mentions = discord.AllowedMentions.none()
+        try:
+            await it.response.defer(ephemeral=True, thinking=True)
+            embeds = [self.card]
+            if include_gear:
+                try:
+                    gear = await self.api.lookup(self.name, equipment=True)
+                except LookupProblem as exc:
+                    return await it.edit_original_response(content=f'공유하지 않았습니다. {exc}', allowed_mentions=mentions)
+                embeds.append(equipment_embed(gear))
+            # Once handed to Discord, a timeout may mean it was actually posted.
+            # In that case don't resend automatically or from the other button.
+            self.sent = True
+            try:
+                await channel.send(embeds=embeds, allowed_mentions=mentions, silent=True)
+            except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+                rejected = isinstance(exc, discord.HTTPException) and 400 <= exc.status < 500 and exc.status != 408
+                self.sent = not rejected
+                message = ('공유하지 못했습니다. 봇의 채널 전송 및 링크 첨부 권한을 확인해 주세요.' if rejected else
+                           '전송 여부를 확인할 수 없습니다. 중복 공유를 막기 위해 현재 채널을 먼저 확인해 주세요.')
+            else:
+                message = '이 채널에 캐릭터와 장비를 공유했습니다.' if include_gear else '이 채널에 캐릭터만 공유했습니다.'
+            await it.edit_original_response(content=message, allowed_mentions=mentions)
+        finally:
+            self.sharing = False
+
+    @discord.ui.button(label='이 채널에 공유', style=discord.ButtonStyle.primary)
+    async def share(self, it, button):
+        await self.publish(it, include_gear=False)
+
+    @discord.ui.button(label='장비도 함께 공개', style=discord.ButtonStyle.secondary)
+    async def share_gear(self, it, button):
+        await self.publish(it, include_gear=True)

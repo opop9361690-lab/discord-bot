@@ -139,7 +139,7 @@ class Blizzard:
         if not isinstance(query, str) or not 1 <= len(query.strip()) <= 100:
             return []
         doc, _ = self.get('/data/wow/search/item', 'static-forever-kr', 'ko_KR',
-                          params={'name.ko_KR':query.strip(), '_page':1, '_pageSize':50, 'orderby':'id'})
+                          params={'name.ko_KR':query.strip(), '_page':1, '_pageSize':50})
         rows = doc.get('results')
         if not isinstance(rows, list):
             raise MarketError('한국어 품목 검색 결과 형식 오류')

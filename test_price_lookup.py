@@ -130,6 +130,15 @@ class Prices(unittest.IsolatedAsyncioTestCase):
         r = await p.lookup(self.s,'검은 상자')
         self.assertEqual((r['status'],r['candidates_truncated'],r['min_unit_copper']), ('ambiguous',True,None))
 
+    async def test_korean_token_noise_is_excluded_and_arcanite_is_exact(self):
+        self.db.execute('INSERT INTO prices VALUES (113,12360,279900)')
+        result = await p.lookup(self.s, '아케이나이트 주괴')
+        self.assertEqual((result['status'], result['item_id'], result['min_unit_copper']), ('ok',12360,279900))
+        self.api.search_ko.assert_not_called()
+        self.api.search_ko.return_value = [(1, '낡은 그레이트소드'), (2, '라이트포지 주괴'), (3, '큰 마나 물약')]
+        result = await p.lookup(self.s, '마나 물약')
+        self.assertEqual(result['candidates'], [{'item_id':3, 'name':'큰 마나 물약'}])
+
     async def test_revalidates_snapshot_after_network_call(self):
         def slow_catalog(_):
             self.now = T + m.GAP + 1

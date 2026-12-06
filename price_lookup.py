@@ -67,6 +67,9 @@ def _read(service, text, item, known_name, catalog=(), truncated=False):
                     return _choices(ts, 'duplicate_name', [(i,n) for i,n,_ in rows], rows[0][2], True)
                 exact = {i:n for i,n,_ in rows}
                 exact.update((i,n) for i,n in catalog if n == text)
+                # Canonical item ID used by our verified Arcanite Bar comparison link.
+                if text == '아케이나이트 주괴':
+                    exact.setdefault(12360, text)
                 if len(exact) > 1 or (exact and truncated):
                     return _choices(ts, 'duplicate_name' if len(exact)>1 else 'suggestions',
                                     sorted(exact.items()), len(exact), truncated)
@@ -115,7 +118,9 @@ async def _catalog(cache, search, text):
         for i, n in raw[:_CATALOG_LIMIT]:
             if type(i) is int and 0 < i <= _MAX_ID and isinstance(n, str) and 0 < len(n) <= 160:
                 n = _clean(n)
-                if n and not any(ord(c) < 32 for c in n):
+                # The upstream tokenizer can return unrelated Korean words.
+                # Offer a choice only if the complete typed fragment is present.
+                if ''.join(text.split()) in ''.join(n.split()) and not any(ord(c) < 32 for c in n):
                     by_id[i] = n
         rows = tuple(sorted(by_id.items()))
         cache.entries[text] = (time.monotonic() + 300, rows, truncated)

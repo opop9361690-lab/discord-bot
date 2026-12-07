@@ -7,7 +7,8 @@ from guild_tickets import Tickets, TicketView
 import discord
 from discord import app_commands
 
-from forever_character import ShareableCharacterView, ForeverAPI, LookupProblem, registered, summary, private_profile_details, add_armory
+from forever_character import (ShareableCharacterView, ProfileView, ForeverAPI, LookupProblem,
+                               registered, summary, private_profile_details, add_armory, card_name)
 
 
 CHANNEL_ID = 1572975822489526343  # 겜코 와우포에버 / ┆길드가입신청
@@ -150,6 +151,20 @@ class GuildApplications:
                 result += ' 신청자에게 전체 이름과 진영을 개별 확인해 주세요.'
         await it.edit_original_response(content=result, view=view, allowed_mentions=discord.AllowedMentions.none())
 
+    async def by_name(self, it, name):
+        if it.guild_id != self.guild_id:
+            return await it.response.send_message('이 서버에서만 사용할 수 있습니다.', ephemeral=True)
+        await it.response.defer(ephemeral=True, thinking=True)
+        try:
+            # Query only the KR Forever public API, never Discord registration or invite records.
+            profile = await self.api.lookup(name)
+            content = '\n'.join(filter(None, (card_name(profile, name), summary(profile),
+                                             private_profile_details(profile))))
+            view = ProfileView(it.user.id, name, self.api, profile)
+        except LookupProblem as exc:
+            content, view = str(exc), None
+        await it.edit_original_response(content=content, view=view, allowed_mentions=discord.AllowedMentions.none())
+
     async def mine(self, it):
         if it.guild_id != self.guild_id:
             return await it.response.send_message('이 서버에서만 사용할 수 있습니다.', ephemeral=True)
@@ -178,3 +193,9 @@ def install(bot, guild_id, log_id, role_id):
     @app_commands.guild_only()
     async def my_character(interaction: discord.Interaction):
         await feature.mine(interaction)
+
+    @bot.tree.command(name='캐릭터', description='한국 포에버 캐릭터를 전체 이름으로 조회합니다. 결과는 본인에게만 보입니다.')
+    @app_commands.guild_only()
+    @app_commands.describe(닉네임='게임 캐릭터의 주 이름과 보조 이름 (예: 화 삑)')
+    async def named_character(interaction: discord.Interaction, 닉네임: str):
+        await feature.by_name(interaction, 닉네임)

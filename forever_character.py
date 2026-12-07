@@ -122,6 +122,23 @@ def text(value, missing='미제공', limit=64):
     return discord.utils.escape_markdown(discord.utils.escape_mentions(one_line))
 
 
+def card_name(profile, lookup_name):
+    # This view is only built after a successful lookup. Reuse the lookup
+    # surname only if the API returns the matching first name alone.
+    first = profile.get('name')
+    last = profile.get('surname')
+    if isinstance(first, str) and first.strip().isalpha():
+        first = first.strip()
+        if isinstance(last, str) and last.strip().isalpha():
+            return text(f'{first} {last.strip()}')
+        if not last:
+            parts = unicodedata.normalize('NFC', lookup_name).replace('-', ' ').split()
+            if (len(parts) == 2 and all(p.isalpha() for p in parts)
+                    and parts[0].casefold() == unicodedata.normalize('NFC', first).casefold()):
+                return text(f'{first} {parts[1]}')
+    return text(first)
+
+
 def registered(data):
     faction, name = data
     # A separate plain code block lets desktop/mobile clients copy only the name.
@@ -144,15 +161,21 @@ def summary(data, registered_faction):
             f'길드: {text(data.get("guild"))} · 장착 아이템 레벨: {text(data.get("equipped_item_level"))}' + warning)
 
 
+def item_level(item):
+    raw = item.get('level')
+    value = raw.get('value') if isinstance(raw, dict) else raw
+    return str(value) if type(value) is int and value >= 0 else ''
+
+
 def equipment_embed(data):
     embed = discord.Embed(title='내 캐릭터 장비')
     lines = []
     for item in data.get('equipped_items', [])[:30]:
         if not isinstance(item, dict):
             continue
-        level = item.get('level')
-        level = level.get('value') if isinstance(level, dict) else None
-        lines.append(f'{text(item.get("slot"), "부위 미제공", 30)}: {text(item.get("name"), "이름 미제공", 56)} · {text(level, "레벨 미제공")}')
+        line = f'{text(item.get("slot"), "부위 미제공", 30)}: {text(item.get("name"), "이름 미제공", 56)}'
+        level = item_level(item)
+        lines.append(f'{line} · 레벨 {level}' if level else line)
     embed.description = ('\n'.join(lines)[:4096] if lines else '공개된 장착 아이템이 없습니다.')
     return embed
 
@@ -201,7 +224,7 @@ def detail_embed(item):
         return str(value) if type(value) is int and value >= 0 else ''
 
     field('부위 · 품질 · 유형', ' · '.join(filter(None, (named(item.get(k)) for k in ('slot','quality','item_subclass')))))
-    field('아이템 레벨', number(value_of(item.get('level'))))
+    field('아이템 레벨', item_level(item))
     field('귀속', named(item.get('binding')))
     field('방어도', number(value_of(item.get('armor'))))
     stats = []
@@ -253,6 +276,22 @@ class ItemDetails(discord.ui.View):
         return False
 
 
+class SharedItemDetails(ItemDetails):
+    """Only attached to explicitly shared gear; each selection still replies privately."""
+    def __init__(self, items, guild_id, channel_id):
+        super().__init__(None, items)
+        self.guild_id, self.channel_id = guild_id, channel_id
+        self.timeout = 900
+        if self.children:
+            self.children[0].placeholder = '아이템 상세 보기 (선택한 사람에게만 표시)'
+
+    async def interaction_check(self, it):
+        if (it.guild_id, it.channel_id) == (self.guild_id, self.channel_id):
+            return True
+        await it.response.send_message('장비를 공유한 채널에서 선택해 주세요.', ephemeral=True)
+        return False
+
+
 class EquipmentView(discord.ui.View):
     def __init__(self, owner, name, api):
         super().__init__(timeout=180)
@@ -282,7 +321,7 @@ class ShareableCharacterView(EquipmentView):
         super().__init__(owner, name, api)
         self.guild_id, self.channel_id = guild_id, channel_id
         # Never copy the private response, registration record, or full API payload.
-        self.card = discord.Embed(title=text(profile.get('name')),
+        self.card = discord.Embed(title=card_name(profile, name),
                                   description=f'직업: {text(profile.get("character_class"))} · 레벨: {text(profile.get("level"))}')
         self.sharing = self.sent = False
         add_armory(self, name, profile)
@@ -310,17 +349,23 @@ class ShareableCharacterView(EquipmentView):
         try:
             await it.response.defer(ephemeral=True, thinking=True)
             embeds = [self.card]
+            options = {}
             if include_gear:
                 try:
                     gear = await self.api.lookup(self.name, equipment=True)
                 except LookupProblem as exc:
                     return await it.edit_original_response(content=f'공유하지 않았습니다. {exc}', allowed_mentions=mentions)
-                embeds.append(equipment_embed(gear))
+                equipment = equipment_embed(gear)
+                details = SharedItemDetails(gear['equipped_items'], self.guild_id, self.channel_id)
+                if details.items:
+                    equipment.set_footer(text='상세 보기는 15분간 사용하지 않으면 만료됩니다.')
+                    options['view'] = details
+                embeds.append(equipment)
             # Once handed to Discord, a timeout may mean it was actually posted.
             # In that case don't resend automatically or from the other button.
             self.sent = True
             try:
-                await channel.send(embeds=embeds, allowed_mentions=mentions, silent=True)
+                await channel.send(embeds=embeds, allowed_mentions=mentions, silent=True, **options)
             except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
                 rejected = isinstance(exc, discord.HTTPException) and 400 <= exc.status < 500 and exc.status != 408
                 self.sent = not rejected

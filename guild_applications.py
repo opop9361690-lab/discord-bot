@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 
 from forever_character import (ShareableCharacterView, ProfileView, ForeverAPI, LookupProblem,
-                               registered, summary, private_profile_details, add_armory, card_name)
+                               registered, summary, profile_embed, add_armory)
 
 
 CHANNEL_ID = 1572975822489526343  # 겜코 와우포에버 / ┆길드가입신청
@@ -121,7 +121,7 @@ class GuildApplications:
             raise LookupProblem('등업 기록을 지금 읽을 수 없습니다. 잠시 뒤 다시 확인해 주세요.') from exc
 
     async def character_info(self, it, uid, *, invite=False):
-        view = None
+        view = embed = None
         try:
             data = await self.signup(it, uid)
             if not data:
@@ -132,13 +132,12 @@ class GuildApplications:
                 result = registered(data)
                 try:
                     profile = await self.api.lookup(name)
-                    result += '\n' + summary(profile, faction)
-                    if not invite:
-                        extra = private_profile_details(profile)
-                        if extra:
-                            result += '\n' + extra
+                    if invite:
+                        result += '\n' + summary(profile, faction)
+                    else:
+                        result = None
+                        embed = profile_embed(profile, name, data)
                         view = ShareableCharacterView(uid, name, self.api, it.guild_id, it.channel_id, profile)
-                        result += '\n기본 공유: 캐릭터명·직업·레벨만 공개합니다. 장비는 ‘장비도 함께 공개’를 눌러야 포함됩니다.'
                 except LookupProblem as exc:
                     result += f'\nAPI 조회: {exc}'
                     if not invite:
@@ -149,7 +148,7 @@ class GuildApplications:
             result = str(exc)
             if invite:
                 result += ' 신청자에게 전체 이름과 진영을 개별 확인해 주세요.'
-        await it.edit_original_response(content=result, view=view, allowed_mentions=discord.AllowedMentions.none())
+        await it.edit_original_response(content=result, embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
 
     async def by_name(self, it, name):
         if it.guild_id != self.guild_id:
@@ -158,12 +157,12 @@ class GuildApplications:
         try:
             # Query only the KR Forever public API, never Discord registration or invite records.
             profile = await self.api.lookup(name)
-            content = '\n'.join(filter(None, (card_name(profile, name), summary(profile),
-                                             private_profile_details(profile))))
+            embed = profile_embed(profile, name)
             view = ProfileView(it.user.id, name, self.api, profile)
+            content = None
         except LookupProblem as exc:
-            content, view = str(exc), None
-        await it.edit_original_response(content=content, view=view, allowed_mentions=discord.AllowedMentions.none())
+            content, embed, view = str(exc), None, None
+        await it.edit_original_response(content=content, embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
 
     async def mine(self, it):
         if it.guild_id != self.guild_id:

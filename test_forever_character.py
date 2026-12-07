@@ -117,8 +117,8 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         self.feature.api.lookup.assert_awaited_once_with('아샤 달빛')
         self.it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         answer = self.it.edit_original_response.await_args.kwargs
-        self.assertNotIn('다른 사람', answer['content'])
-        self.assertIn('진영이 다릅니다', answer['content'])
+        self.assertNotIn('다른 사람', str(answer['embed'].to_dict()))
+        self.assertIn('진영이 다릅니다', str(answer['embed'].to_dict()))
         self.assertEqual(answer['allowed_mentions'].to_dict(), {'parse': []})
         view = answer['view']
         intruder = N(user=N(id=2), response=AsyncMock())
@@ -129,7 +129,7 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         self.it.response.defer.reset_mock()
         await view.children[0].callback(self.it)
         self.it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-        self.assertIn('머리: 모자 · 레벨 47', self.it.edit_original_response.await_args.kwargs['embed'].description)
+        self.assertEqual(self.it.edit_original_response.await_args.kwargs['embed'].fields[0].value, '머리　**모자** · 레벨 47')
         self.feature.api.lookup.assert_awaited_with('아샤 달빛', equipment=True)
 
 
@@ -152,9 +152,9 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         self.feature.api.lookup.assert_awaited_once_with(name)
         self.it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         msg = self.it.edit_original_response.await_args.kwargs
-        self.assertIn(name, msg['content'])
-        self.assertNotIn('비밀값', msg['content'])
-        self.assertNotIn('등업', msg['content'])
+        self.assertIn(name, str(msg['embed'].to_dict()))
+        self.assertNotIn('비밀값', str(msg['embed'].to_dict()))
+        self.assertNotIn('등업', str(msg['embed'].to_dict()))
         self.assertEqual(msg['allowed_mentions'].to_dict(), {'parse':[]})
         view = msg['view']
         self.assertEqual({b.label for b in view.children}, {'장비 보기','능력치 보기','전투정보실에서 보기'})
@@ -217,7 +217,7 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
                             ({'value': 47}, ' · 레벨 47'), (12, ' · 레벨 12')]:
             with self.subTest(raw=raw):
                 item = {'slot': {'name':'손'}, 'name':'장갑', 'level':raw, 'required_level':9}
-                self.assertEqual(f.equipment_embed({'equipped_items':[item]}).description, '손: 장갑' + suffix)
+                self.assertEqual(f.equipment_embed({'equipped_items':[item]}).fields[0].value, '손　**장갑**' + suffix)
                 fields = {field.name: field.value for field in f.detail_embed(item).fields}
                 self.assertEqual(fields.get('아이템 레벨'), suffix.split()[-1] if suffix else None)
 
@@ -245,7 +245,7 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         await view.share_gear.callback(self.it)
         parts = self.it.channel.send.await_args.kwargs['embeds']
         self.assertEqual(len(parts), 2)
-        self.assertIn('모자',parts[1].description)
+        self.assertIn('모자', parts[1].fields[0].value)
         for secret in ('@everyone','삭제대상','비밀길드','등업','아샤 달빛','비공개정보'):
             self.assertNotIn(secret, str([e.to_dict() for e in parts]))
         self.feature.api.lookup.assert_awaited_with('아샤 달빛',equipment=True)
@@ -402,6 +402,40 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         self.assertIn('없습니다', f.statistics_embed({}).description)
         self.assertEqual(set(view.card.to_dict())-{'type','flags'}, {'title','description'})
         self.it.channel.send.assert_not_awaited()
+
+    def test_mobile_gear_groups_are_ordered_and_keep_unknown_slots(self):
+        items = [{'slot':{'type':'HEAD','name':'머리'}, 'name':'투구'},
+                 {'slot':{'name':'주장비'}, 'name':'검'}, {'slot':{'name':'새 부위'}, 'name':'장비'},
+                 {'slot':{'name':'목'}, 'name':'목걸이'}, {'slot':{'name':'등'}, 'name':'망토'}]
+        card = f.equipment_embed({'equipped_items':items})
+        self.assertEqual(card.description, '착용 장비 5개')
+        self.assertEqual([v.name for v in card.fields], ['무기','방어구','장신구 · 액세서리','망토 · 의복','기타'])
+        self.assertTrue(all(not v.inline for v in card.fields))
+        self.assertIn('새 부위', card.fields[-1].value)
+        card = f.equipment_embed({'equipped_items':[{'slot':{'name':'머리'},'name':'가'*56}]*30})
+        self.assertGreater(len(card.fields), 1)
+        self.assertTrue(all(len(v.value) <= 1024 for v in card.fields))
+        self.assertEqual(sum(v.value.count('가'*56) for v in card.fields), 30)
+
+    def test_profile_layout_separates_private_registration_and_preserves_zero(self):
+        p = {'name':'겜', 'surname':'코', 'level':60, 'race':{'name':'언데드'},
+             'character_class':{'name':'성기사'}, 'experience':0, 'faction':{'type':'HORDE'}}
+        named = f.profile_embed(p, '겜 코')
+        self.assertEqual((named.title, named.description), ('겜 코','레벨 60 · 언데드 · 성기사'))
+        self.assertFalse(any(v.name == '내 등록 정보' for v in named.fields))
+        self.assertNotIn('미제공', str(named.to_dict()))
+        self.assertIn('경험치: 0', str(named.to_dict()))
+        mine = f.profile_embed(p, '겜 코', ('얼라이언스','겜 코'))
+        self.assertIn('\n겜 코\n', next(v.value for v in mine.fields if v.name == '내 등록 정보'))
+        self.assertTrue(any(v.name == '진영 확인' for v in mine.fields))
+
+    def test_item_identity_survives_missing_stats_and_quality_is_text(self):
+        item = {'name':'투구','slot':{'name':'머리'},'quality':{'name':'희귀','type':'RARE'}}
+        card = f.detail_embed(item)
+        self.assertEqual(card.description, '희귀 · 머리')
+        self.assertFalse(card.fields)
+        item.update(armor={'value':534}, binding={'name':'획득 시 귀속'})
+        self.assertEqual([v.name for v in f.detail_embed(item).fields], ['방어도','귀속'])
 
     def test_profile_optional_stats_do_not_make_up_values(self):
         self.assertEqual(f.private_profile_details({'experience':False}), '')

@@ -147,7 +147,7 @@ def registered(data):
     return f'등업 기록 진영: {text(faction)}\n등록 캐릭터명 (복사용):\n```\n{safe}\n```'
 
 
-def summary(data, registered_faction=''):
+def faction_info(data, registered_faction=''):
     faction = data.get('faction') or {}
     key = faction.get('type') if isinstance(faction, dict) else None
     label = {'HORDE': '호드', 'ALLIANCE': '얼라이언스'}.get(key) or text(faction)
@@ -155,10 +155,42 @@ def summary(data, registered_faction=''):
     stored = labels.get(registered_faction.strip().lower())
     actual = key if key in ('HORDE', 'ALLIANCE') else labels.get(label.lower())
     warning = '\n주의: 등업 기록과 API 진영이 다릅니다. 본인에게 다시 확인해 주세요.' if stored and actual and stored != actual else ''
+    return label, warning
+
+
+def summary(data, registered_faction=''):
+    label, warning = faction_info(data, registered_faction)
     parts = ' · '.join(text(data.get(k)) for k in ('race', 'character_class'))
     return (f'블리자드 KR 포에버: 레벨 {text(data.get("level"))} · {parts}\n'
             f'API 진영: {label} · 규칙: {text(data.get("ruleset"))}\n'
             f'길드: {text(data.get("guild"))} · 장착 아이템 레벨: {text(data.get("equipped_item_level"))}' + warning)
+
+
+def profile_embed(data, name, registration=None):
+    """Private profile only; never use as the channel share card."""
+    level = text(data.get('level'), '')
+    identity = [f'레벨 {level}' if level else '', text(data.get('race'), ''), text(data.get('character_class'), '')]
+    card = discord.Embed(title=card_name(data, name), description=' · '.join(filter(None, identity)) or None,
+                         colour=0x3972A3)
+    faction, warning = faction_info(data, registration[0] if registration else '')
+    affiliation = ' · '.join(filter(None, (faction if faction != '미제공' else '', text(data.get('ruleset'), ''))))
+    guild = text(data.get('guild'), '')
+    if affiliation:
+        card.add_field(name='진영 · 규칙', value=affiliation)
+    if guild:
+        card.add_field(name='길드', value=guild)
+    equipped = data.get('equipped_item_level')
+    if type(equipped) is int and equipped >= 0:
+        card.add_field(name='장착 아이템 레벨', value=str(equipped))
+    extra = private_profile_details(data)
+    if extra:
+        card.add_field(name='성장 기록', value=extra, inline=False)
+    if registration:
+        card.add_field(name='내 등록 정보', value=registered(registration), inline=False)
+        if warning:
+            card.add_field(name='진영 확인', value=warning.strip(), inline=False)
+        card.set_footer(text='기본 공유는 이름·직업·레벨만 공개합니다. 장비는 따로 선택하세요.')
+    return card
 
 
 def item_level(item):
@@ -167,17 +199,44 @@ def item_level(item):
     return str(value) if type(value) is int and value >= 0 else ''
 
 
+# Prefer stable API slot types, with Korean labels for payloads without a type.
+GEAR_GROUPS = (
+    ('무기', {'MAIN_HAND','OFF_HAND','RANGED','RANGEDRIGHT','RELIC'}, {'주장비','보조장비','원거리 장비','유물'}),
+    ('방어구', {'HEAD','SHOULDER','CHEST','WRIST','HANDS','WAIST','LEGS','FEET'},
+     {'머리','어깨','가슴','손목','손','허리','다리','발'}),
+    ('장신구 · 액세서리', {'NECK','FINGER_1','FINGER_2','TRINKET_1','TRINKET_2'},
+     {'목','반지 1','반지 2','장신구 1','장신구 2'}),
+    ('망토 · 의복', {'BACK','SHIRT','BODY','TABARD'}, {'등','속옷','겉옷'}),
+)
+
+
 def equipment_embed(data, subject='내 캐릭터'):
-    embed = discord.Embed(title=f'{subject} 장비')
-    lines = []
+    card = discord.Embed(title=f'{subject} 장비', colour=0x3972A3)
+    groups = {label: [] for label, _, _ in GEAR_GROUPS}
+    groups['기타'] = []
+    count = 0
     for item in data.get('equipped_items', [])[:30]:
         if not isinstance(item, dict):
             continue
-        line = f'{text(item.get("slot"), "부위 미제공", 30)}: {text(item.get("name"), "이름 미제공", 56)}'
+        slot = item.get('slot')
+        label = text(slot, '부위 미제공', 30)
+        key = slot.get('type') if isinstance(slot, dict) else None
+        group = next((g for g, keys, labels in GEAR_GROUPS if (isinstance(key, str) and key in keys) or label in labels), '기타')
         level = item_level(item)
-        lines.append(f'{line} · 레벨 {level}' if level else line)
-    embed.description = ('\n'.join(lines)[:4096] if lines else '공개된 장착 아이템이 없습니다.')
-    return embed
+        line = f'{label}　**{text(item.get("name"), "이름 미제공", 56)}**'
+        groups[group].append(f'{line} · 레벨 {level}' if level else line)
+        count += 1
+    card.description = f'착용 장비 {count}개' if count else '공개된 장착 아이템이 없습니다.'
+    for group, lines in groups.items():
+        chunk, heading = '', group
+        for line in lines:
+            if chunk and len(chunk) + len(line) + 1 > 1024:
+                card.add_field(name=heading, value=chunk, inline=False)
+                chunk, heading = '', group + ' (계속)'
+            chunk = chunk + '\n' + line if chunk else line
+        if chunk:
+            card.add_field(name=heading, value=chunk, inline=False)
+    return card
 
 
 def private_profile_details(profile):
@@ -223,9 +282,14 @@ def detail_embed(item):
     def number(value):
         return str(value) if type(value) is int and value >= 0 else ''
 
-    field('부위 · 품질 · 유형', ' · '.join(filter(None, (named(item.get(k)) for k in ('slot','quality','item_subclass')))))
+    card_type = ' · '.join(filter(None, (named(item.get(k)) for k in ('quality','slot','item_subclass'))))
+    embed.description = card_type or None
+    quality = item.get('quality')
+    palette = {'POOR':0x808080, 'COMMON':0xA6A6A6, 'UNCOMMON':0x36A64F, 'RARE':0x3876CB,
+               'EPIC':0x9856CC, 'LEGENDARY':0xC8792A}
+    quality_type = quality.get('type') if isinstance(quality, dict) else None
+    embed.colour = palette.get(quality_type, 0x3972A3) if isinstance(quality_type, str) else 0x3972A3
     field('아이템 레벨', item_level(item))
-    field('귀속', named(item.get('binding')))
     field('방어도', number(value_of(item.get('armor'))))
     stats = []
     raw_stats = item.get('stats')
@@ -246,7 +310,8 @@ def detail_embed(item):
     enchants = item.get('enchantments')
     if isinstance(enchants, list):
         field('마법부여', '\n'.join(filter(None, (display(v) for v in enchants[:5]))))
-    if not embed.fields:
+    field('귀속', named(item.get('binding')))
+    if not embed.fields and not embed.description:
         embed.description = '블리자드가 제공한 추가 장비 정보가 없습니다.'
     return embed
 

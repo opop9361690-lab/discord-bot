@@ -147,7 +147,7 @@ def registered(data):
     return f'등업 기록 진영: {text(faction)}\n등록 캐릭터명 (복사용):\n```\n{safe}\n```'
 
 
-def summary(data, registered_faction):
+def summary(data, registered_faction=''):
     faction = data.get('faction') or {}
     key = faction.get('type') if isinstance(faction, dict) else None
     label = {'HORDE': '호드', 'ALLIANCE': '얼라이언스'}.get(key) or text(faction)
@@ -167,8 +167,8 @@ def item_level(item):
     return str(value) if type(value) is int and value >= 0 else ''
 
 
-def equipment_embed(data):
-    embed = discord.Embed(title='내 캐릭터 장비')
+def equipment_embed(data, subject='내 캐릭터'):
+    embed = discord.Embed(title=f'{subject} 장비')
     lines = []
     for item in data.get('equipped_items', [])[:30]:
         if not isinstance(item, dict):
@@ -186,8 +186,8 @@ def private_profile_details(profile):
     return ' · '.join(f'{label}: {value:,}' for label, value in fields if type(value) is int and value >= 0)
 
 
-def statistics_embed(data):
-    embed = discord.Embed(title='내 캐릭터 능력치')
+def statistics_embed(data, subject='내 캐릭터'):
+    embed = discord.Embed(title=f'{subject} 능력치')
     for key, label in [('health', '생명력'), ('power', '자원'), ('strength', '힘'), ('agility', '민첩성'),
                        ('intellect', '지능'), ('stamina', '체력'), ('armor', '방어도')]:
         value = data.get(key)
@@ -296,6 +296,7 @@ class EquipmentView(discord.ui.View):
     def __init__(self, owner, name, api):
         super().__init__(timeout=180)
         self.owner, self.name, self.api = owner, name, api
+        self.subject = '내 캐릭터'
 
     async def interaction_check(self, it):
         if it.user.id == self.owner:
@@ -309,22 +310,39 @@ class EquipmentView(discord.ui.View):
         try:
             data = await self.api.lookup(self.name, equipment=True)
             details = ItemDetails(self.owner, data['equipped_items'])
-            await it.edit_original_response(embed=equipment_embed(data), view=details if details.items else None,
+            await it.edit_original_response(embed=equipment_embed(data, self.subject), view=details if details.items else None,
                                             allowed_mentions=discord.AllowedMentions.none())
         except LookupProblem as exc:
             await it.edit_original_response(content=str(exc), allowed_mentions=discord.AllowedMentions.none())
 
 
-class ShareableCharacterView(EquipmentView):
+class ProfileView(EquipmentView):
+    """Private inspection controls shared by both commands. No publish action."""
+    def __init__(self, owner, name, api, profile, *, personal=False):
+        super().__init__(owner, name, api)
+        if not personal:
+            self.subject = card_name(profile, name)
+            self.show.label = '장비 보기'
+        add_armory(self, name, profile)
+
+    @discord.ui.button(label='능력치 보기', style=discord.ButtonStyle.secondary)
+    async def stats(self, it, button):
+        await it.response.defer(ephemeral=True, thinking=True)
+        try:
+            data = await self.api.lookup(self.name, statistics=True)
+            await it.edit_original_response(embed=statistics_embed(data, self.subject), allowed_mentions=discord.AllowedMentions.none())
+        except LookupProblem as exc:
+            await it.edit_original_response(content=str(exc), allowed_mentions=discord.AllowedMentions.none())
+
+class ShareableCharacterView(ProfileView):
     """Only the invoking member can deliberately publish to the originating channel."""
     def __init__(self, owner, name, api, guild_id, channel_id, profile):
-        super().__init__(owner, name, api)
+        super().__init__(owner, name, api, profile, personal=True)
         self.guild_id, self.channel_id = guild_id, channel_id
         # Never copy the private response, registration record, or full API payload.
         self.card = discord.Embed(title=card_name(profile, name),
                                   description=f'직업: {text(profile.get("character_class"))} · 레벨: {text(profile.get("level"))}')
         self.sharing = self.sent = False
-        add_armory(self, name, profile)
 
     async def interaction_check(self, it):
         if it.user.id == self.owner and (it.guild_id, it.channel_id) == (self.guild_id, self.channel_id):
@@ -376,15 +394,6 @@ class ShareableCharacterView(EquipmentView):
             await it.edit_original_response(content=message, allowed_mentions=mentions)
         finally:
             self.sharing = False
-
-    @discord.ui.button(label='능력치 보기', style=discord.ButtonStyle.secondary)
-    async def stats(self, it, button):
-        await it.response.defer(ephemeral=True, thinking=True)
-        try:
-            data = await self.api.lookup(self.name, statistics=True)
-            await it.edit_original_response(embed=statistics_embed(data), allowed_mentions=discord.AllowedMentions.none())
-        except LookupProblem as exc:
-            await it.edit_original_response(content=str(exc), allowed_mentions=discord.AllowedMentions.none())
 
     @discord.ui.button(label='이 채널에 공유', style=discord.ButtonStyle.primary)
     async def share(self, it, button):

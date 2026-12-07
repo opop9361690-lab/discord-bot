@@ -107,6 +107,9 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         cmd = bot.tree.get_command('내캐릭터', guild=guild)
         self.assertTrue(cmd.guild_only)
         self.assertEqual(cmd.parameters, [])
+        named = bot.tree.get_command('캐릭터', guild=guild)
+        self.assertTrue(named.guild_only)
+        self.assertEqual([(p.name, p.required) for p in named.parameters], [('닉네임', True)])
         await bot.close()
 
     async def test_personal_private_lookup_and_owner_only_button(self):
@@ -138,6 +141,59 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
                                                 'equipped_items':[{'name':'비밀장비'}], 'private':'비공개정보'}
         await self.feature.mine(self.it)
         return self.it.edit_original_response.await_args.kwargs['view']
+
+    async def test_named_lookup_only_reads_public_data_and_has_no_share(self):
+        self.feature.signup = AsyncMock(side_effect=AssertionError('must not read signup'))
+        self.it.channel = N(send=AsyncMock())
+        name = '다른 사람'
+        self.feature.api.lookup.return_value = {'name':'다른', 'surname':'사람', 'level':10,
+                                                'private':'비밀값', 'character_class':{'name':'사제'}}
+        await self.feature.by_name(self.it, name)
+        self.feature.api.lookup.assert_awaited_once_with(name)
+        self.it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        msg = self.it.edit_original_response.await_args.kwargs
+        self.assertIn(name, msg['content'])
+        self.assertNotIn('비밀값', msg['content'])
+        self.assertNotIn('등업', msg['content'])
+        self.assertEqual(msg['allowed_mentions'].to_dict(), {'parse':[]})
+        view = msg['view']
+        self.assertEqual({b.label for b in view.children}, {'장비 보기','능력치 보기','전투정보실에서 보기'})
+        self.assertIn('/character/다른-사람', unquote(next(b.url for b in view.children if b.url)))
+        self.assertTrue(await view.interaction_check(self.it))
+        stranger = N(user=N(id=2), response=AsyncMock())
+        self.assertFalse(await view.interaction_check(stranger))
+        self.assertTrue(stranger.response.send_message.await_args.kwargs['ephemeral'])
+        self.feature.api.lookup.return_value = {'equipped_items':[{'name':'로브'}]}
+        await view.show.callback(self.it)
+        self.it.response.defer.assert_awaited_with(ephemeral=True, thinking=True)
+        self.feature.api.lookup.assert_awaited_with(name, equipment=True)
+        gear = self.it.edit_original_response.await_args.kwargs
+        self.assertEqual(gear['embed'].title, name + ' 장비')
+        picker = gear['view']
+        self.assertFalse(await picker.interaction_check(stranger))
+        picker.children[0]._values = ['0']
+        await picker.children[0].callback(self.it)
+        self.assertTrue(self.it.response.send_message.await_args.kwargs['ephemeral'])
+        self.feature.api.lookup.return_value = {'health':217}
+        await view.stats.callback(self.it)
+        self.it.response.defer.assert_awaited_with(ephemeral=True, thinking=True)
+        self.feature.api.lookup.assert_awaited_with(name, statistics=True)
+        self.assertEqual(self.it.edit_original_response.await_args.kwargs['embed'].title, name + ' 능력치')
+        self.it.channel.send.assert_not_awaited()
+        self.feature.signup.assert_not_awaited()
+
+    async def test_named_lookup_failure_and_wrong_server_stay_private(self):
+        self.feature.api.lookup.side_effect = f.LookupProblem('공개 프로필을 찾지 못했습니다.')
+        await self.feature.by_name(self.it, '없는 이름')
+        self.it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        result = self.it.edit_original_response.await_args.kwargs
+        self.assertIsNone(result['view'])
+        self.assertIn('공개 프로필', result['content'])
+        for other in (None, 100):
+            self.it.guild_id = other
+            await self.feature.by_name(self.it, '다른 이름')
+            self.assertTrue(self.it.response.send_message.await_args.kwargs['ephemeral'])
+        self.feature.api.lookup.assert_awaited_once()
 
     async def test_shared_card_with_first_name_only(self):
         self.it.channel = N(send=AsyncMock())

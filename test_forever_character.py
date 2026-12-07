@@ -195,6 +195,31 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         self.feature.api.lookup.assert_awaited_with('아샤 달빛',equipment=True)
         self.it.response.defer.assert_awaited_with(ephemeral=True,thinking=True)
 
+    async def test_shared_gear_viewer_gets_private_allowlisted_item(self):
+        view = await self.prepare_share()
+        self.feature.api.lookup.return_value = {'equipped_items': [{'name':'모자', 'armor':{'value':32}, 'private':'비밀'}]}
+        await view.share_gear.callback(self.it)
+        picker = self.it.channel.send.await_args.kwargs['view']
+        viewer = N(user=N(id=2), response=AsyncMock(), guild_id=self.it.guild_id, channel_id=self.it.channel_id)
+        self.assertTrue(await picker.interaction_check(viewer))
+        picker.children[0]._values = ['0']
+        await picker.children[0].callback(viewer)
+        reply = viewer.response.send_message.await_args.kwargs
+        self.assertTrue(reply['ephemeral'])
+        self.assertEqual(reply['allowed_mentions'].to_dict(), {'parse':[]})
+        self.assertEqual(reply['embed'].title, '모자')
+        self.assertIn('32', str(reply['embed'].to_dict()))
+        self.assertNotIn('비밀', str(reply['embed'].to_dict()))
+        self.it.channel.send.assert_awaited_once()
+        viewer.channel_id += 1
+        self.assertFalse(await picker.interaction_check(viewer))
+
+    async def test_empty_shared_gear_has_no_picker(self):
+        view = await self.prepare_share()
+        self.feature.api.lookup.return_value = {'equipped_items': []}
+        await view.share_gear.callback(self.it)
+        self.assertNotIn('view', self.it.channel.send.await_args.kwargs)
+
     async def test_wrong_actor_wrong_destination_and_readonly_do_not_publish(self):
         view = await self.prepare_share()
         for user, guild, channel, writable in [(2,99,g.CHANNEL_ID,True),(1,10,g.CHANNEL_ID,True),

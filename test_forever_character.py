@@ -126,7 +126,7 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
         self.it.response.defer.reset_mock()
         await view.children[0].callback(self.it)
         self.it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-        self.assertIn('머리: 모자 · 47', self.it.edit_original_response.await_args.kwargs['embed'].description)
+        self.assertIn('머리: 모자 · 레벨 47', self.it.edit_original_response.await_args.kwargs['embed'].description)
         self.feature.api.lookup.assert_awaited_with('아샤 달빛', equipment=True)
 
 
@@ -138,6 +138,32 @@ class PrivateFlows(unittest.IsolatedAsyncioTestCase):
                                                 'equipped_items':[{'name':'비밀장비'}], 'private':'비공개정보'}
         await self.feature.mine(self.it)
         return self.it.edit_original_response.await_args.kwargs['view']
+
+    async def test_shared_card_with_first_name_only(self):
+        self.it.channel = N(send=AsyncMock())
+        self.it.permissions = N(view_channel=True, send_messages=True, send_messages_in_threads=False)
+        await self.feature.mine(self.it)
+        view = self.it.edit_original_response.await_args.kwargs['view']
+        await view.share.callback(self.it)
+        card, = self.it.channel.send.await_args.kwargs['embeds']
+        self.assertEqual(card.title, '아샤 달빛')
+        self.assertEqual(set(card.to_dict()) - {'type', 'flags'}, {'title', 'description'})
+
+    def test_card_name_prefers_api_and_never_appends_unmatched_record(self):
+        self.assertEqual(f.card_name({'name':'첫', 'surname':'둘'}, '다른 이름'), '첫 둘')
+        self.assertEqual(f.card_name({'name':'첫'}, '다른 이름'), '첫')
+        self.assertEqual(f.card_name({'name':'첫 둘'}, '첫 둘'), '첫 둘')
+        self.assertEqual(f.card_name({'name':'첫'}, '첫-둘'), '첫 둘')
+        self.assertEqual(f.card_name({}, '다른 이름'), '미제공')
+
+    def test_missing_item_levels_omit_only_the_level(self):
+        for raw, suffix in [(None, ''), ({}, ''), ({'value': False}, ''), (-1, ''),
+                            ({'value': 47}, ' · 레벨 47'), (12, ' · 레벨 12')]:
+            with self.subTest(raw=raw):
+                item = {'slot': {'name':'손'}, 'name':'장갑', 'level':raw, 'required_level':9}
+                self.assertEqual(f.equipment_embed({'equipped_items':[item]}).description, '손: 장갑' + suffix)
+                fields = {field.name: field.value for field in f.detail_embed(item).fields}
+                self.assertEqual(fields.get('아이템 레벨'), suffix.split()[-1] if suffix else None)
 
     async def test_public_default_allowlist_and_one_post_across_buttons(self):
         view = await self.prepare_share()

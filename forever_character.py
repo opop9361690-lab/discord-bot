@@ -276,6 +276,22 @@ class ItemDetails(discord.ui.View):
         return False
 
 
+class SharedItemDetails(ItemDetails):
+    """Only attached to explicitly shared gear; each selection still replies privately."""
+    def __init__(self, items, guild_id, channel_id):
+        super().__init__(None, items)
+        self.guild_id, self.channel_id = guild_id, channel_id
+        self.timeout = 900
+        if self.children:
+            self.children[0].placeholder = '아이템 상세 보기 (선택한 사람에게만 표시)'
+
+    async def interaction_check(self, it):
+        if (it.guild_id, it.channel_id) == (self.guild_id, self.channel_id):
+            return True
+        await it.response.send_message('장비를 공유한 채널에서 선택해 주세요.', ephemeral=True)
+        return False
+
+
 class EquipmentView(discord.ui.View):
     def __init__(self, owner, name, api):
         super().__init__(timeout=180)
@@ -333,17 +349,23 @@ class ShareableCharacterView(EquipmentView):
         try:
             await it.response.defer(ephemeral=True, thinking=True)
             embeds = [self.card]
+            options = {}
             if include_gear:
                 try:
                     gear = await self.api.lookup(self.name, equipment=True)
                 except LookupProblem as exc:
                     return await it.edit_original_response(content=f'공유하지 않았습니다. {exc}', allowed_mentions=mentions)
-                embeds.append(equipment_embed(gear))
+                equipment = equipment_embed(gear)
+                details = SharedItemDetails(gear['equipped_items'], self.guild_id, self.channel_id)
+                if details.items:
+                    equipment.set_footer(text='상세 보기는 15분간 사용하지 않으면 만료됩니다.')
+                    options['view'] = details
+                embeds.append(equipment)
             # Once handed to Discord, a timeout may mean it was actually posted.
             # In that case don't resend automatically or from the other button.
             self.sent = True
             try:
-                await channel.send(embeds=embeds, allowed_mentions=mentions, silent=True)
+                await channel.send(embeds=embeds, allowed_mentions=mentions, silent=True, **options)
             except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
                 rejected = isinstance(exc, discord.HTTPException) and 400 <= exc.status < 500 and exc.status != 408
                 self.sent = not rejected
@@ -371,4 +393,3 @@ class ShareableCharacterView(EquipmentView):
     @discord.ui.button(label='장비도 함께 공개', style=discord.ButtonStyle.secondary)
     async def share_gear(self, it, button):
         await self.publish(it, include_gear=True)
-

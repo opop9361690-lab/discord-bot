@@ -8,6 +8,7 @@ import zipfile
 
 import discord
 import raid_html
+from raid_delivery_card import summary, attachment_link
 
 log = logging.getLogger(__name__)
 DAY = 86400
@@ -100,14 +101,22 @@ def files(num, data):
         i += 1
 
 
-async def deliver(send, r, data, private):
+async def deliver(send, r, data, private, uid):
+    # The generator escapes user text, so literal article tags count complete messages.
+    # V2 does not expand an attachment unless a File component is present.
+    count = data.count(b'<article>')
     for f in files(r['num'], data):
-        text = f"{r['num']}번 공대 대화 기록입니다."
-        if '.zip.' in f.filename:
-            text += ' 분할 ZIP 파일을 모두 같은 폴더에 저장한 뒤 7-Zip에서 .001 파일을 여세요.'
         try:
-            kwargs = {'ephemeral': True} if private else {'silent': True}
-            await send(text, file=f, allowed_mentions=NONE, **kwargs)
+            options = {'ephemeral': True, 'wait': True} if private else {'silent': True}
+            message = await send(file=f, view=summary(r, uid, count, f.filename), allowed_mentions=NONE, **options)
+            # Linking requires the uploaded attachment URL. The first card always
+            # has a restart-safe file action if editing it fails or a link expires.
+            link = attachment_link(message)
+            if link:
+                try:
+                    await message.edit(view=summary(r, uid, count, link[0], link[1]), allowed_mentions=NONE)
+                except (discord.HTTPException, OSError):
+                    log.warning('Raid receipt link edit unavailable; file button retained')
         finally:
             f.close()
 
@@ -130,7 +139,7 @@ async def download(cog, it, r):
     data = await cog.store.get_html(r['num'])
     if not eligible(cog, it, r):
         raise Problem('열람 기간이 지났습니다.')
-    await deliver(it.followup.send, r, data, True)
+    await deliver(it.followup.send, r, data, True, it.user.id)
 
 
 class RecordView(discord.ui.View):
@@ -393,7 +402,7 @@ async def dms(cog, r):
             u = cog.bot.get_user(uid) or await cog.bot.fetch_user(uid)
             if u.bot:
                 continue
-            await deliver(u.send, r, data, False)
+            await deliver(u.send, r, data, False, uid)
         except Exception as exc:
             log.warning('raid %s DM unavailable: %s', r['num'], type(exc).__name__)
             continue

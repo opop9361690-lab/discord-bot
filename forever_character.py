@@ -18,15 +18,23 @@ class LookupProblem(Exception):
     """Only raise with a public, credential-free Korean explanation."""
 
 
-def slug(name):
-    # Realmless: https://blizzard.pinta.land/forever/characters-and-guilds/
-    clean = unicodedata.normalize('NFC', name.strip()).lower()
+class ProfileNotFound(LookupProblem):
+    """Only the exact full-name character profile GET returned HTTP 404."""
+
+
+def _full_name_parts(name):
+    clean = unicodedata.normalize('NFC', name.strip()) if isinstance(name, str) else ''
     parts = clean.split()
     if len(parts) == 1:
         parts = clean.split('-')
-    if len(clean) > 64 or len(parts) != 2 or not all(p.isalpha() for p in parts):
+    if len(clean.lower()) > 64 or len(parts) != 2 or not all(p.lower().isalpha() for p in parts):
         raise LookupProblem('주 이름과 보조 이름을 띄어 쓴 전체 이름인지 확인해 주세요.')
-    return quote('-'.join(parts), safe='-')
+    return parts
+
+
+def slug(name):
+    # Realmless: https://blizzard.pinta.land/forever/characters-and-guilds/
+    return quote('-'.join(_full_name_parts(name)).lower(), safe='-')
 
 
 ARMORY = 'https://worldofwarcraft.blizzard.com/ko-kr/forever/kr/armory'
@@ -84,7 +92,7 @@ class ForeverAPI:
         url = API + slug(name) + ('/' + section if section else '')
         try:
             return await asyncio.wait_for(self._fetch(url, section), timeout=15)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, RecursionError) as exc:
             raise LookupProblem('블리자드 API에 지금 연결할 수 없습니다. 잠시 뒤 다시 시도해 주세요.') from exc
 
     async def _fetch(self, url, section):
@@ -98,9 +106,10 @@ class ForeverAPI:
                             self._expires = 0
                         continue
                     if response.status == 404:
+                        if not section:
+                            raise ProfileNotFound('한국 포에버에서 공개 프로필을 찾지 못했습니다. 전체 이름과 공개 여부를 확인해 주세요.')
                         raise LookupProblem({'equipment': '블리자드에 공개된 장비 정보가 없습니다.',
-                                             'statistics': '블리자드에 공개된 능력치가 없습니다.'}.get(section,
-                                            '한국 포에버에서 공개 프로필을 찾지 못했습니다. 전체 이름과 공개 여부를 확인해 주세요.'))
+                                             'statistics': '블리자드에 공개된 능력치가 없습니다.'}[section])
                     if response.status == 429:
                         raise LookupProblem('블리자드 API 요청이 많습니다. 잠시 뒤 다시 시도해 주세요.')
                     if response.status != 200:
@@ -111,6 +120,52 @@ class ForeverAPI:
                             or (not section and not isinstance(data.get('name'), str))):
                         raise LookupProblem('블리자드 응답에 필요한 정보가 없습니다.')
                     return data
+
+
+_armory_api = ForeverAPI()
+_ARMORY_CHECK_NAME_AND_LEVEL = '전투정보실에서 캐릭터를 확인하지 못했습니다. 입력한 캐릭터의 전체 이름(주 이름과 보조 이름)이 정확한지, 캐릭터가 10레벨 이상인지 확인해 주세요.'
+_ARMORY_RETRY = '지금은 전투정보실에서 캐릭터 정보를 확인할 수 없습니다. 잠시 뒤 다시 시도해 주세요.'
+
+
+def _matches_armory_profile(data, parts):
+    if not isinstance(data, dict) or not isinstance(data.get('name'), str):
+        return False
+    given, surname = (p.lower() for p in parts)
+    last = data.get('surname')
+    if last is not None:
+        if not isinstance(last, str):
+            return False
+        last = unicodedata.normalize('NFC', last.strip()).lower()
+        if last and last != surname:
+            return False
+    # The exact full-name route can legitimately return just the given name.
+    first = unicodedata.normalize('NFC', data['name'].strip())
+    if first.lower() == given:
+        return True
+    try:
+        return [p.lower() for p in _full_name_parts(first)] == [given, surname]
+    except LookupProblem:
+        return False
+
+
+async def verify_armory_character(name: str) -> str:
+    """Check the public KR Forever profile, not account ownership, for private signup."""
+    parts = _full_name_parts(name)
+    normalized = ' '.join(parts)
+    try:
+        data = await _armory_api.lookup(normalized)
+    except ProfileNotFound as exc:
+        raise LookupProblem(_ARMORY_CHECK_NAME_AND_LEVEL) from exc
+    except LookupProblem as exc:
+        raise LookupProblem(_ARMORY_RETRY) from exc
+    if not _matches_armory_profile(data, parts):
+        raise LookupProblem(_ARMORY_RETRY)
+    level = data.get('level')
+    if type(level) is not int or level <= 0:
+        raise LookupProblem(_ARMORY_RETRY)
+    if level < 10:
+        raise LookupProblem(_ARMORY_CHECK_NAME_AND_LEVEL)
+    return normalized
 
 
 def text(value, missing='미제공', limit=64):

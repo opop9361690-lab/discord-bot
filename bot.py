@@ -9,6 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.ui import Modal, TextInput, View, Button
+from forever_character import LookupProblem, verify_armory_character
 
 # ================= [Render 웹 포트 열기 (24시간 유지용)] =================
 def run_web():
@@ -73,41 +74,47 @@ class VerifyModal(Modal, title="등업 신청서"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        guild = interaction.guild
-        member = interaction.user
-        
+        if interaction.guild_id != GUILD_ID or interaction.guild is None:
+            return await interaction.response.send_message('이 서버에서만 등업을 신청할 수 있습니다.', ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        mentions = discord.AllowedMentions.none()
+
+        async def reply(text):
+            await interaction.edit_original_response(content=text, allowed_mentions=mentions)
+
+        try:
+            char_name = await verify_armory_character(self.character_name.value)
+        except LookupProblem as exc:
+            return await reply(str(exc))
+
+        guild, member = interaction.guild, interaction.user
+        chosen_faction = self.faction.value.strip()
         add_role = guild.get_role(ROLE_ADD_ID)
         remove_role = guild.get_role(ROLE_REMOVE_ID) if ROLE_REMOVE_ID else None
-        
-        try:
-            if add_role:
-                await member.add_roles(add_role)
-            if remove_role and remove_role in member.roles:
-                await member.remove_roles(remove_role)
-        except discord.Forbidden:
-            print("경고: 봇의 역할 순서가 시청자/권한대기 역할보다 낮아 역할을 부여하지 못했습니다.")
-
-        chosen_faction = self.faction.value.strip()
-        char_name = self.character_name.value.strip()
-            
-        await interaction.response.send_message(
-            f"✅ **등업 신청이 완료되었습니다!**\n• 진영: {chosen_faction}\n• 캐릭터명: {char_name}", 
-            ephemeral=True
-        )
-        
-        # 일반 등업 로그 채널로 전송
         log_channel = guild.get_channel(LOG_CHANNEL_ID)
-        if log_channel:
-            embed = discord.Embed(
-                title="📝 신규 등업 신청 로그",
-                color=discord.Color.green(),
-                timestamp=discord.utils.utcnow()
-            )
-            embed.set_thumbnail(url=member.display_avatar.url)
-            embed.add_field(name="신청자 계정", value=f"{member.mention} ({member.name})", inline=False)
-            embed.add_field(name="진영", value=chosen_faction, inline=True)
-            embed.add_field(name="캐릭터명", value=char_name, inline=True)
-            await log_channel.send(embed=embed)
+        if not add_role or not log_channel:
+            return await reply('시청자 역할 또는 등업 로그 채널을 찾을 수 없습니다. 운영진에게 알려 주세요.')
+        try:
+            await member.add_roles(add_role)
+        except discord.HTTPException:
+            return await reply('시청자 역할 부여를 확인하지 못했습니다. 운영진에게 알려 주세요.')
+        role_warning = ''
+        if remove_role and remove_role in member.roles:
+            try:
+                await member.remove_roles(remove_role)
+            except discord.HTTPException:
+                role_warning = '\n권한대기 역할을 회수하지 못했습니다. 운영진에게 알려 주세요.'
+
+        embed = discord.Embed(title="📝 신규 등업 신청 로그", color=discord.Color.green(), timestamp=discord.utils.utcnow())
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.add_field(name="신청자 계정", value=f"{member.mention} ({member.name})", inline=False)
+        embed.add_field(name="진영", value=chosen_faction, inline=True)
+        embed.add_field(name="캐릭터명", value=char_name, inline=True)
+        try:
+            await log_channel.send(embed=embed, allowed_mentions=mentions)
+        except discord.HTTPException:
+            return await reply('시청자 역할은 부여했지만 등업 로그 저장을 확인하지 못했습니다. 운영진에게 알려 주세요.' + role_warning)
+        await reply(f"등업 신청이 완료되었습니다!\n• 진영: {chosen_faction}\n• 캐릭터명: {char_name}" + role_warning)
 
 VERIFY_CHANGE = "verify:main-character:v1"
 

@@ -36,6 +36,10 @@ def record(member=ME, name=OLD, author=BOT, faction=FACTION):
 
 class MainCharacterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        verifier = patch.object(mc, 'verify_armory_character', new_callable=AsyncMock)
+        self.verify = verifier.start()
+        self.addCleanup(verifier.stop)
+        self.verify.side_effect = lambda name: name
         self.guild = N(id=GUILD, owner_id=999, me=N(id=BOT, top_role=10, guild_permissions=N(manage_nicknames=True)))
         self.member = N(id=ME, guild=self.guild, top_role=1, nick='서버 별명',
                         add_roles=AsyncMock(), remove_roles=AsyncMock())
@@ -101,6 +105,7 @@ class MainCharacterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fields[0]['required'])
         self.assertFalse(modal.sync_nick.default)
         self.channel.history.assert_not_called()
+        self.verify.assert_not_awaited()
 
     async def test_edit_latest_own_signup_preserving_all_embeds_and_private_receipt(self):
         # Another applicant's embed even has the same original character name.
@@ -111,8 +116,8 @@ class MainCharacterTests(unittest.IsolatedAsyncioTestCase):
         expected = deepcopy([e.to_dict() for e in self.target.embeds])
         self.assertEqual(await guild_applications.latest_profile(self.channel, BOT, ME), (FACTION, OLD))
         modal = await self.open()
-        with patch('forever_character.ForeverAPI.lookup', side_effect=AssertionError('private profiles need no lookup')):
-            result = await self.submit(modal, unicodedata.normalize('NFD', ' 새   이름 '))
+        result = await self.submit(modal, unicodedata.normalize('NFD', ' 새   이름 '))
+        self.verify.assert_awaited_once_with(NEW)
         self.expected_edits = 1
         self.assertIn('기록했습니다', result)
         self.assertIn(f'이전 캐릭터명: {OLD}', result)
@@ -149,6 +154,7 @@ class MainCharacterTests(unittest.IsolatedAsyncioTestCase):
         result = await self.submit(await self.open(), sync=True)
         self.assertIn('본인의 등업 기록이 없습니다', result)
         self.assertNotIn('타인', result)
+        self.verify.assert_not_awaited()
         self.channel.send.assert_not_awaited()
         self.member.edit.assert_not_awaited()
 
@@ -171,6 +177,7 @@ class MainCharacterTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(it.response.send_message.await_args.kwargs['ephemeral'])
             it.response.defer.assert_not_awaited()
         self.channel.history.assert_not_called()
+        self.verify.assert_not_awaited()
         self.channel.send.assert_not_awaited()
 
     async def test_invalid_names_and_limit_do_not_touch_records(self):
@@ -204,6 +211,65 @@ class MainCharacterTests(unittest.IsolatedAsyncioTestCase):
         self.target.edit.assert_awaited_once()
         await self.submit(await self.open(), sync=True)
         self.assertEqual(self.member.edit.await_count, 2)
+
+    async def test_lookup_rejection_or_outage_leaves_registration_nickname_and_form_unchanged(self):
+        modal = await self.open()
+        revision = modal.session.revision
+        for problem in ('한국 포에버에서 공개 프로필을 찾지 못했습니다.',
+                        '블리자드 API에 지금 연결할 수 없습니다. 잠시 뒤 다시 시도해 주세요.'):
+            with self.subTest(problem=problem):
+                self.verify.side_effect = mc.LookupProblem(problem)
+                self.assertEqual(await self.submit(modal, NEW, sync=True), problem)
+                self.verify.assert_awaited_once_with(NEW)
+                self.verify.reset_mock()
+                self.assertEqual(await guild_applications.latest_profile(self.channel, BOT, ME), (FACTION, OLD))
+                self.assertEqual(modal.session.revision, revision)
+                self.assertIsNone(modal.accepted_key)
+                self.member.edit.assert_not_awaited()
+                self.target.edit.assert_not_awaited()
+
+    async def test_same_name_nickname_retry_requires_a_new_successful_lookup(self):
+        modal = await self.open()
+        await self.submit(modal)
+        self.expected_edits = 1
+        self.verify.reset_mock()
+        self.verify.side_effect = mc.LookupProblem('전투정보실에서 캐릭터를 찾지 못했습니다.')
+        result = await self.submit(modal, NEW, sync=True)
+        self.assertEqual(result, str(self.verify.side_effect))
+        self.verify.assert_awaited_once_with(NEW)
+        self.member.edit.assert_not_awaited()
+        self.assertEqual(self.member.nick, '서버 별명')
+        self.target.edit.assert_awaited_once()
+
+    async def test_success_uses_verified_spelling_and_edits_log_before_nickname(self):
+        submitted, verified = 'aria moon', 'Aria Moon'
+        events = []
+        write = self.target.edit.side_effect
+        nick = self.member.edit.side_effect
+
+        async def verify(name):
+            self.assertEqual(name, submitted)
+            events.append('verified')
+            return verified
+
+        async def edit_record(**kwargs):
+            result = await write(**kwargs)
+            events.append('log saved')
+            return result
+
+        async def edit_nick(**kwargs):
+            events.append('nickname')
+            self.assertEqual(kwargs['nick'], verified)
+            return await nick(**kwargs)
+
+        self.verify.side_effect = verify
+        self.target.edit.side_effect = edit_record
+        self.member.edit.side_effect = edit_nick
+        self.expected_edits = 1
+        result = await self.submit(await self.open(), submitted, sync=True)
+        self.assertEqual(events, ['verified', 'log saved', 'nickname'])
+        self.assertEqual(await guild_applications.latest_profile(self.channel, BOT, ME), (FACTION, verified))
+        self.assertIn(f'현재 캐릭터명: {verified}', result)
 
     async def test_too_long_for_nick_keeps_unabridged_character(self):
         name = '가' * 62 + ' 나'
@@ -266,6 +332,7 @@ class MainCharacterTests(unittest.IsolatedAsyncioTestCase):
         self.records.insert(0, record(name='다른 이름'))
         result = await self.submit(modal, sync=True)
         self.assertIn('현재 캐릭터명: 다른 이름', result)
+        self.verify.assert_awaited_once_with(NEW)
         self.target.edit.assert_awaited_once()
         self.member.edit.assert_not_awaited()
 

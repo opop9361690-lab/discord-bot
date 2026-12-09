@@ -32,23 +32,37 @@ def applicant(message, bot_id):
     return int(match[1]) if match else None
 
 
-def profile(message, bot_id, member_id):
+REVISED_NAME = '수정한 캐릭터명'
+
+
+def _profile_entry(message, bot_id, member_id):
     if message.author.id != bot_id:
         return None
-    for embed in message.embeds:
+    for index, embed in enumerate(message.embeds):
         fields = {f.name: f.value for f in embed.fields}
         if (re.match(rf'^<@!?{member_id}>(?:\s|$)', fields.get('신청자 계정', ''))
                 and fields.get('진영') and fields.get('캐릭터명')):
-            return fields['진영'], fields['캐릭터명']
+            return index, (fields['진영'], fields.get(REVISED_NAME) or fields['캐릭터명'])
+    return None
+
+
+def profile(message, bot_id, member_id):
+    entry = _profile_entry(message, bot_id, member_id)
+    return entry[1] if entry else None
+
+
+async def latest_profile_record(channel, bot_id, member_id):
+    async for message in channel.history(limit=None, oldest_first=False):
+        entry = _profile_entry(message, bot_id, member_id)
+        if entry:
+            index, data = entry
+            return message, index, data
     return None
 
 
 async def latest_profile(channel, bot_id, member_id):
-    async for message in channel.history(limit=None, oldest_first=False):
-        data = profile(message, bot_id, member_id)
-        if data:
-            return data
-    return None
+    record = await latest_profile_record(channel, bot_id, member_id)
+    return record[2] if record else None
 
 
 class ApplyView(discord.ui.View):

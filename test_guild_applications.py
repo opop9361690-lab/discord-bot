@@ -69,6 +69,24 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(g.profile(record(555), 1, 55))
         self.assertIsNone(g.profile(record(55, bot_id=8), 1, 55))
 
+    async def test_mine_and_streamer_invite_both_use_revised_signup_name(self):
+        signup = record(55, '원래 이름')
+        signup.embeds[0].add_field(name='수정한 캐릭터명', value='바꾼 이름', inline=False)
+        self.logs.history = history(record(555), signup)
+        self.feature.api.lookup = AsyncMock(side_effect=g.LookupProblem('비공개'))
+        self.it.user.roles = [self.role]
+        for command in (self.feature.mine, self.feature.details):
+            with self.subTest(command=command.__name__):
+                self.feature.api.lookup.reset_mock()
+                self.it.response.defer.reset_mock()
+                await command(self.it)
+                self.feature.api.lookup.assert_awaited_once_with('바꾼 이름')
+                self.it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+                text = self.it.edit_original_response.await_args.kwargs['content']
+                self.assertIn('바꾼 이름', text)
+                self.assertIn('호드', text)
+                self.assertNotIn('원래 이름', text)
+
     async def test_missing_record(self):
         self.it.user.roles = [self.role]
         self.logs.history = history()

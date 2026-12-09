@@ -66,6 +66,18 @@ async def _sync_nick(member, name):
     return '서버 닉네임도 변경했습니다.'
 
 
+def _revised_embeds(message, index, name):
+    # Replace only the selected field in the matching card, leaving other embeds and metadata intact.
+    embeds = list(message.embeds)
+    raw = embeds[index].to_dict()
+    fields = [field for field in raw['fields'] if field['name'] != guild_applications.REVISED_NAME]
+    after = next(i for i, field in enumerate(fields) if field['name'] == '캐릭터명') + 1
+    fields.insert(after, {'name': guild_applications.REVISED_NAME, 'value': name, 'inline': False})
+    raw['fields'] = fields
+    embeds[index] = discord.Embed.from_dict(raw)
+    return embeds
+
+
 class MainCharacterModal(discord.ui.Modal, title='내 메인 캐릭터 변경'):
     def __init__(self, guild_id, log_id, member_id):
         super().__init__(timeout=300)
@@ -106,34 +118,31 @@ class MainCharacterModal(discord.ui.Modal, title='내 메인 캐릭터 변경'):
         if logs is None or not _readable(logs, it.guild.me):
             return '등업 로그를 읽을 수 없습니다. 운영진에게 확인해 주세요.'
         try:
-            data = await asyncio.wait_for(guild_applications.latest_profile(logs, it.guild.me.id, self.member_id), 90)
+            record = await asyncio.wait_for(
+                guild_applications.latest_profile_record(logs, it.guild.me.id, self.member_id), 90)
         except _IO_ERRORS:
             return '등업 기록을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.'
-        if data is None:
+        if record is None:
             return '이 서버에 본인의 등업 기록이 없습니다. 먼저 등업을 신청해 주세요.'
-        faction, old = data
+        message, index, (_, old) = record
         same = _key(old) == key
         if (self.revision != self.session.revision or
                 (self.accepted_key is not None and (not same or self.accepted_key != key))):
             return f'이전 변경 양식입니다. 다시 열어 주세요.\n현재 캐릭터명: {old}'
         if same:
             name = old  # Retain the exact registered spelling when only retrying a nickname.
-            status = '이미 같은 캐릭터가 등록되어 새 로그를 작성하지 않았습니다.'
+            status = '이미 같은 캐릭터가 등록되어 신청 로그를 수정하지 않았습니다.'
         else:
             perms = logs.permissions_for(it.guild.me)
             if not (perms.view_channel and perms.read_message_history and perms.send_messages and perms.embed_links):
                 return '등업 로그에 기록할 권한이 없습니다. 운영진에게 확인해 주세요.'
-            embed = discord.Embed(title='메인 캐릭터 변경 기록', timestamp=discord.utils.utcnow())
-            for field, value in [('신청자 계정', f'<@{self.member_id}>'), ('진영', faction),
-                                 ('캐릭터명', name), ('이전 캐릭터명', old)]:
-                embed.add_field(name=field, value=value, inline=False)
             try:
-                await logs.send(embed=embed, silent=True, allowed_mentions=_NO_MENTIONS)
+                await message.edit(embeds=_revised_embeds(message, index, name), allowed_mentions=_NO_MENTIONS)
             except _IO_ERRORS:
-                return '변경 로그 저장을 확인하지 못했습니다. 닉네임은 변경하지 않았습니다. 다시 확인해 주세요.'
+                return '신청 로그의 변경 사항 저장을 확인하지 못했습니다. 닉네임은 변경하지 않았습니다. 다시 확인해 주세요.'
             self.session.revision += 1
             self.revision = self.session.revision
-            status = '메인 캐릭터 변경을 기록했습니다.'
+            status = '기존 등업 신청 로그에 메인 캐릭터명 변경을 기록했습니다.'
         self.accepted_key = key
         result = f'{status}\n이전 캐릭터명: {old}\n현재 캐릭터명: {name}'
         if sync:

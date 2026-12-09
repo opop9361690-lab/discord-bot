@@ -7,7 +7,7 @@ import aiohttp
 import discord
 
 import guild_applications
-from forever_character import LookupProblem, slug
+from forever_character import LookupProblem, slug, verify_armory_character
 
 
 _NO_MENTIONS = discord.AllowedMentions.none()
@@ -129,13 +129,18 @@ class MainCharacterModal(discord.ui.Modal, title='내 메인 캐릭터 변경'):
         if (self.revision != self.session.revision or
                 (self.accepted_key is not None and (not same or self.accepted_key != key))):
             return f'이전 변경 양식입니다. 다시 열어 주세요.\n현재 캐릭터명: {old}'
+        if not same:
+            perms = logs.permissions_for(it.guild.me)
+            if not (perms.view_channel and perms.read_message_history and perms.send_messages and perms.embed_links):
+                return '등업 로그에 기록할 권한이 없습니다. 운영진에게 확인해 주세요.'
+        try:
+            name = await verify_armory_character(name)
+        except LookupProblem as exc:
+            return str(exc)
         if same:
             name = old  # Retain the exact registered spelling when only retrying a nickname.
             status = '이미 같은 캐릭터가 등록되어 신청 로그를 수정하지 않았습니다.'
         else:
-            perms = logs.permissions_for(it.guild.me)
-            if not (perms.view_channel and perms.read_message_history and perms.send_messages and perms.embed_links):
-                return '등업 로그에 기록할 권한이 없습니다. 운영진에게 확인해 주세요.'
             try:
                 await message.edit(embeds=_revised_embeds(message, index, name), allowed_mentions=_NO_MENTIONS)
             except _IO_ERRORS:

@@ -183,11 +183,14 @@ async def _finish_open(cog, row, room, panel, first=None, record=None):
         if step in ('creating', 'notice_ready', 'notice_sending'):
             row['open_step'] = 'notice_saved'
         await _save(cog)
+    if record is not None and (row.get('record') != record.id or row.get('open_step') != 'record_saved'):
+        row['record'], row['open_step'] = record.id, 'record_saved'
+        await _save(cog)  # Checkpoint discovered evidence before touching Discord.
+    if record is None and (row.get('open_step') != 'notice_saved' or row.get('record')):
+        raise OpenProblem('record outcome unknown')
     if not first.pinned:
         await first.pin(reason='공대채널 이용 및 기록 수령 안내')
     if record is None:
-        if row.get('open_step') != 'notice_saved' or row.get('record'):
-            raise OpenProblem('record outcome unknown')
         body = _record(row['num'], row['owner_name'], row['created'], room)
         row['open_step'] = 'record_sending'
         await _save(cog)
@@ -235,7 +238,8 @@ async def _opening_room(cog, guild, category, row, inventory):
         # A channel name or copyable topic is never proof of creation by this bot.
         action = discord.AuditLogAction.channel_create
         reason = f'공대 #{num:03d} 개설자 ID {uid}'
-        async for entry in guild.audit_logs(limit=None, action=action, user=guild.me):
+        since = datetime.fromtimestamp(max(0, row['created'] - 60), timezone.utc)
+        async for entry in guild.audit_logs(limit=None, action=action, user=guild.me, after=since):
             if (entry.action == action and entry.user_id == guild.me.id and entry.reason == reason
                     and getattr(entry.target, 'id', None) == cid):
                 break
@@ -248,9 +252,9 @@ async def _opening_room(cog, guild, category, row, inventory):
     return room
 
 
-async def _own_message(channel, bot_id, heading, saved_id):
+async def _own_message(channel, bot_id, heading, saved_id, after):
     found = None
-    async for msg in channel.history(limit=None):
+    async for msg in channel.history(limit=None, after=after):
         if (msg.author.id != bot_id or msg.webhook_id is not None or msg.channel.id != channel.id
                 or msg.guild is None or msg.guild.id != channel.guild.id):
             continue
@@ -302,8 +306,11 @@ async def recover_openings(cog):
                     raise OpenProblem('invalid reservation number')
                 room = await _opening_room(cog, guild, category, row, inventory)
                 label = f"{row['num']:03d}"
-                first = await _own_message(room, guild.me.id, f'공대채널({label})가 개설되었습니다.', row.get('notice', 0))
-                record = await _own_message(panel, guild.me.id, f'공대 #{label}', row['record'])
+                # Use server-derived channel creation time, not the worker clock.
+                # Neither message could predate this room; include its entire first second.
+                after = discord.utils.snowflake_time(room.id) - timedelta(seconds=1)
+                first = await _own_message(room, guild.me.id, f'공대채널({label})가 개설되었습니다.', row.get('notice', 0), after)
+                record = await _own_message(panel, guild.me.id, f'공대 #{label}', row['record'], after)
                 # A heading alone must not authorize editing some other bot message.
                 if record:
                     lines = record.content.splitlines()

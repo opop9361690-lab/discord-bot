@@ -4,6 +4,7 @@ import logging
 import discord
 from discord.ext import commands, tasks
 from raid_store import Store
+from raid_delivery_card import FileLink
 from raid_open import Panel, recover_openings
 from raid_close import CloseView, RecordView, mine, maintain
 
@@ -160,6 +161,7 @@ class Rooms(commands.Cog):
 async def install(bot,guild_id,viewer_id):
     cog=Rooms(bot,guild_id,viewer_id)
     await bot.add_cog(cog)
+    bot.add_dynamic_items(FileLink)
     for view in (Panel(cog),CloseView(cog),RecordView(cog)):
         bot.add_view(view)
     cog.upkeep.start()

@@ -16,6 +16,16 @@ def interaction(uid=7, guild=None):
     return NS(message=message(), user=NS(id=uid), client=NS(user=NS(id=1)),guild_id=guild,response=NS(send_message=AsyncMock()))
 
 class Cards(unittest.IsolatedAsyncioTestCase):
+    async def test_viewer_button_has_no_bearer_and_download_is_preserved(self):
+        from unittest.mock import patch
+        import os
+        with patch.dict(os.environ, {'RAID_VIEWER_ORIGIN':'https://viewer.example','RAID_VIEWER_CLIENT_ID':'7','RAID_VIEWER_CLIENT_SECRET':'test-only'},clear=True):
+            buttons=summary(ROOM,7,4,'raid-12.html',CDN).to_components()[1]['components']
+            self.assertEqual(buttons[0]['label'],'대화 기록 바로보기')
+            self.assertEqual(buttons[0]['url'],'https://viewer.example/raid/logs/12')
+            self.assertTrue(any(b.get('url')==CDN for b in buttons))
+            self.assertTrue(any(b.get('custom_id') for b in buttons))
+
     async def test_summary_only_not_raw_source_and_dedup(self):
         view=summary(ROOM,7,4,'raid-12.html',CDN)
         p=view.to_components()

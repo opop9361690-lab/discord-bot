@@ -59,6 +59,20 @@ class FileLink(discord.ui.DynamicItem[discord.ui.Button], template=r'raid:file-l
         await it.response.send_message('아래 파일명을 눌러 저장하세요.', view=view, ephemeral=True, allowed_mentions=NONE)
 
 
+def viewer_link(num):
+    from os import getenv
+    if not (getenv('RAID_VIEWER_CLIENT_ID') and getenv('RAID_VIEWER_CLIENT_SECRET')):
+        return None
+    origin = (getenv('RAID_VIEWER_ORIGIN') or getenv('RENDER_EXTERNAL_URL') or '').rstrip('/')
+    try:
+        u = urlsplit(origin)
+        if u.scheme != 'https' or not u.hostname or u.username or u.password or u.path or u.query or u.fragment:
+            return None
+    except ValueError:
+        return None
+    return f'{origin}/raid/logs/{int(num)}'
+
+
 def summary(room, uid, count, filename, url=None):
     view = discord.ui.LayoutView(timeout=None)
     box = discord.ui.Container(accent_colour=0x36A36C)
@@ -74,7 +88,11 @@ def summary(room, uid, count, filename, url=None):
     hint = '분할 ZIP은 모든 조각을 같은 폴더에 저장한 뒤 .001을 여세요.' if '.zip.' in filename else ('ZIP을 풀고 HTML을 브라우저로 여세요.' if filename.endswith('.zip') else 'HTML 파일을 저장한 뒤 브라우저에서 열어 보세요.')
     box.add_item(discord.ui.TextDisplay(f"{hint}\n-# 봇에서 다시 받기: <t:{int(room['closed'])+30*86400}:f>까지"))
     view.add_item(box)
-    row = discord.ui.ActionRow(FileLink(uid))
+    row = discord.ui.ActionRow()
+    browse = viewer_link(room['num'])
+    if browse:
+        row.add_item(discord.ui.Button(label='대화 기록 바로보기', url=browse))
+    row.add_item(FileLink(uid))
     if url is not None:
         row.add_item(discord.ui.Button(label=filename, url=url))
     view.add_item(row)

@@ -12,6 +12,8 @@ from discord.ui import Modal, TextInput, View, Button
 def run_web():
     from flask import Flask
     app = Flask(__name__)
+    from raid_viewer import mount
+    mount(app)
 
     @app.route('/')
     def home():

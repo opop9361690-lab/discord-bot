@@ -218,6 +218,8 @@ class MyBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.members = True
+        if os.getenv("RAID_ENABLED") == "1":
+            intents.message_content = True
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
@@ -227,6 +229,10 @@ class MyBot(commands.Bot):
         install_market_board(self, GUILD_ID)
         from price_command import install as install_price_command
         install_price_command(self, GUILD_ID)
+
+        if os.getenv("RAID_ENABLED") == "1":
+            from raid_rooms import install as install_raid_rooms
+            await install_raid_rooms(self, GUILD_ID, ROLE_ADD_ID)
 
         # 기존 등업 및 스트리머 인증 버튼 등록
         self.add_view(VerifyView())

@@ -1,3 +1,4 @@
-discord.py
+discord.py==2.7.1
 flask
 Pillow==13.0.0
+boto3==1.44.21

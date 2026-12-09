@@ -112,9 +112,9 @@ async def deliver(send, r, data, private, uid):
             # Linking requires the uploaded attachment URL. The first card always
             # has a restart-safe file action if editing it fails or a link expires.
             link = attachment_link(message)
-            if link:
+            if link and message.attachments:
                 try:
-                    await message.edit(view=summary(r, uid, count, link[0], link[1]), allowed_mentions=NONE)
+                    await message.edit(view=summary(r, uid, count, link[0], link[1]), attachments=message.attachments, allowed_mentions=NONE)
                 except (discord.HTTPException, OSError):
                     log.warning('Raid receipt link edit unavailable; file button retained')
         finally:

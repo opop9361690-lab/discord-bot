@@ -4,7 +4,7 @@ import logging
 import discord
 from discord.ext import commands, tasks
 from raid_store import Store
-from raid_open import Panel
+from raid_open import Panel, recover_openings
 from raid_close import CloseView, RecordView, mine, maintain
 
 log = logging.getLogger(__name__)
@@ -144,6 +144,7 @@ class Rooms(commands.Cog):
                         return
                     await self.setup_layout(guild)
                     self.ready=True
+            await recover_openings(self)
             await maintain(self)
         except Exception as e:
             self.ready=False

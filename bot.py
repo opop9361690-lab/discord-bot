@@ -1,4 +1,6 @@
 import os
+import asyncio
+import logging
 import random
 import string
 import time
@@ -107,13 +109,21 @@ class VerifyModal(Modal, title="등업 신청서"):
             embed.add_field(name="캐릭터명", value=char_name, inline=True)
             await log_channel.send(embed=embed)
 
+VERIFY_CHANGE = "verify:main-character:v1"
+
+
 class VerifyView(View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="등업 신청하기", style=discord.ButtonStyle.green, custom_id="verify_btn", emoji="📝")
+    @discord.ui.button(label="등업 신청하기", style=discord.ButtonStyle.green, custom_id="verify_btn", row=0, emoji="📝")
     async def verify_button(self, interaction: discord.Interaction, button: Button):
         await interaction.response.send_modal(VerifyModal())
+
+    @discord.ui.button(label="메인 캐릭터명 변경", style=discord.ButtonStyle.secondary, custom_id=VERIFY_CHANGE, row=0)
+    async def change_character(self, interaction: discord.Interaction, button: Button):
+        from main_character import open_change
+        await open_change(interaction, GUILD_ID, LOG_CHANNEL_ID)
 
 # ----------------- [2. 스트리머 인증 UI] -----------------
 class StreamerAuthModal(Modal, title="스트리머 전용 권한 인증"):
@@ -280,20 +290,43 @@ async def manage_streamer_code(interaction: discord.Interaction, 직접입력: s
     )
     await interaction.response.send_message(msg, ephemeral=True)
 
+@bot.tree.command(name="메인캐릭터변경", description="본인의 등업 기록에 등록된 메인 캐릭터명을 변경합니다.", guild=discord.Object(id=GUILD_ID))
+async def change_my_main(interaction: discord.Interaction):
+    from main_character import open_change
+    await open_change(interaction, GUILD_ID, LOG_CHANNEL_ID)
+
+
+_verify_lock = asyncio.Lock()
+
+
+async def ensure_verify_panel(channel, bot_id):
+    from guild_applications import has_button
+    async with _verify_lock:
+        found = False
+        async for msg in channel.history(limit=None):
+            if msg.author.id != bot_id or not has_button(msg, "verify_btn"):
+                continue
+            found = True
+            if not has_button(msg, VERIFY_CHANGE):
+                await msg.edit(view=VerifyView(), allowed_mentions=discord.AllowedMentions.none())
+        if not found:
+            embed = discord.Embed(
+                title="디코지기 봇 | 등업 안내",
+                description="처음이라면 **등업 신청하기**를, 이미 등록한 이름을 바꾸려면 **메인 캐릭터명 변경**을 눌러 주세요.",
+                color=discord.Color.blue()
+            )
+            await channel.send(embed=embed, view=VerifyView(), silent=True, allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.event
 async def on_ready():
     print(f"로그인 및 명령어 동기화 성공: {bot.user}")
     channel = bot.get_channel(REQUEST_CHANNEL_ID)
     if channel:
-        history = [msg async for msg in channel.history(limit=10)]
-        has_panel = any(msg.author == bot.user and msg.components for msg in history)
-        if not has_panel:
-            embed = discord.Embed(
-                title="디코지기 봇 | 등업 안내",
-                description="아래 버튼을 눌러 **진영**과 **인게임 캐릭터명**을 입력해 주세요.\n제출 즉시 등업 처리가 진행됩니다.",
-                color=discord.Color.blue()
-            )
-            await channel.send(embed=embed, view=VerifyView())
+        try:
+            await ensure_verify_panel(channel, bot.user.id)
+        except discord.HTTPException:
+            logging.getLogger(__name__).exception("등업 패널 확인 또는 갱신 실패")
 
 from youtube_alerts import install as install_youtube_alerts
 install_youtube_alerts(bot)

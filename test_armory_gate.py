@@ -10,7 +10,7 @@ from urllib.parse import unquote
 import forever_character as f
 
 
-UNDERLEVEL = '아직 10레벨이 되지 않아 등업이 불가합니다. 10레벨 이상 달성 후 다시 시도 해 주세요.'
+CHECK_NAME_AND_LEVEL = '전투정보실에서 캐릭터를 확인하지 못했습니다. 입력한 캐릭터의 전체 이름(주 이름과 보조 이름)이 정확한지, 캐릭터가 10레벨 이상인지 확인해 주세요.'
 
 
 class Gate(unittest.IsolatedAsyncioTestCase):
@@ -33,7 +33,7 @@ class Gate(unittest.IsolatedAsyncioTestCase):
                     if level < 10:
                         with self.assertRaises(f.LookupProblem) as caught:
                             await f.verify_armory_character(raw)
-                        self.assertEqual(str(caught.exception), UNDERLEVEL)
+                        self.assertEqual(str(caught.exception), CHECK_NAME_AND_LEVEL)
                     else:
                         self.assertEqual(await f.verify_armory_character(raw), expected)
                     self.lookup.assert_awaited_with(expected)
@@ -44,7 +44,7 @@ class Gate(unittest.IsolatedAsyncioTestCase):
                 await f.verify_armory_character(value)
         self.lookup.assert_not_awaited()
 
-    async def test_incomplete_or_unrelated_profiles_are_never_level_denials(self):
+    async def test_incomplete_or_unrelated_profiles_do_not_blame_input_or_level(self):
         malformed = [None, [], {}, {'name': 'Asha'}, {'level': 9}]
         malformed.extend({'name': 'Asha', 'level': x} for x in (None, 0, -1, True, False, '9', '10', 9.0, {}))
         for level in (9, 10):
@@ -91,11 +91,11 @@ class HttpGate(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call.kwargs['params'], {'namespace': 'profile-forever-kr', 'locale': 'ko_KR'})
             self.assertFalse(call.kwargs['allow_redirects'])
 
-    async def test_only_profile_404_maps_to_level_message(self):
+    async def test_only_profile_404_maps_to_name_and_level_check(self):
         self.http.get.return_value = self.response(404)
         with self.assertRaises(f.LookupProblem) as caught:
             await f.verify_armory_character('Asha Moon')
-        self.assertEqual(str(caught.exception), UNDERLEVEL)
+        self.assertEqual(str(caught.exception), CHECK_NAME_AND_LEVEL)
         with self.assertRaisesRegex(f.ProfileNotFound, '공개 프로필을 찾지 못했습니다'):
             await self.api.lookup('Asha Moon')
         for section, message in [('equipment', '장비 정보'), ('statistics', '능력치')]:

@@ -123,7 +123,7 @@ class ForeverAPI:
 
 
 _armory_api = ForeverAPI()
-_ARMORY_UNDERLEVEL = '아직 10레벨이 되지 않아 등업이 불가합니다. 10레벨 이상 달성 후 다시 시도 해 주세요.'
+_ARMORY_CHECK_NAME_AND_LEVEL = '전투정보실에서 캐릭터를 확인하지 못했습니다. 입력한 캐릭터의 전체 이름(주 이름과 보조 이름)이 정확한지, 캐릭터가 10레벨 이상인지 확인해 주세요.'
 _ARMORY_RETRY = '지금은 전투정보실에서 캐릭터 정보를 확인할 수 없습니다. 잠시 뒤 다시 시도해 주세요.'
 
 
@@ -155,7 +155,7 @@ async def verify_armory_character(name: str) -> str:
     try:
         data = await _armory_api.lookup(normalized)
     except ProfileNotFound as exc:
-        raise LookupProblem(_ARMORY_UNDERLEVEL) from exc
+        raise LookupProblem(_ARMORY_CHECK_NAME_AND_LEVEL) from exc
     except LookupProblem as exc:
         raise LookupProblem(_ARMORY_RETRY) from exc
     if not _matches_armory_profile(data, parts):
@@ -164,7 +164,7 @@ async def verify_armory_character(name: str) -> str:
     if type(level) is not int or level <= 0:
         raise LookupProblem(_ARMORY_RETRY)
     if level < 10:
-        raise LookupProblem(_ARMORY_UNDERLEVEL)
+        raise LookupProblem(_ARMORY_CHECK_NAME_AND_LEVEL)
     return normalized
 
 

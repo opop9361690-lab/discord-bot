@@ -27,7 +27,7 @@ class SignupGate(unittest.IsolatedAsyncioTestCase):
             await form.on_submit(self.it)
 
     async def test_ineligible_or_unavailable_never_changes_roles_or_writes_signup(self):
-        for explanation in ('아직 10레벨이 되지 않아 등업이 불가합니다. 10레벨 이상 달성 후 다시 시도 해 주세요.',
+        for explanation in ('전투정보실에서 캐릭터를 확인하지 못했습니다. 입력한 캐릭터의 전체 이름(주 이름과 보조 이름)이 정확한지, 캐릭터가 10레벨 이상인지 확인해 주세요.',
                             '전투정보실을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.'):
             with self.subTest(message=explanation):
                 self.it.response.defer.reset_mock()

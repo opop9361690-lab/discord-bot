@@ -9,18 +9,29 @@ FILENAME = re.compile(r'raid-[1-9][0-9]*\.(?:html|zip(?:\.[0-9]{3,})?)\Z')
 
 def attachment_link(message):
     # All deliveries attach exactly one file, including multipart ZIP messages.
-    attachments = getattr(message, 'attachments', ())
-    if not isinstance(attachments, (list, tuple)) or len(attachments) != 1:
-        return None
-    item = attachments[0]
-    if not FILENAME.fullmatch(item.filename):
-        return None
-    u = urlsplit(item.url)
-    if (u.scheme != 'https' or u.netloc != 'cdn.discordapp.com' or
-            not u.path.startswith(('/attachments/', '/ephemeral-attachments/')) or
-            not u.path.endswith('/' + item.filename)):
-        return None
-    return item.filename, item.url
+    candidates = []
+    for item in getattr(message, 'attachments', ()) or ():
+        candidates.append((item.filename, item.url))
+    def collect(components):
+        for c in components:
+            if isinstance(c, discord.FileComponent):
+                for address in (c.media.url, c.media.proxy_url):
+                    if address:
+                        candidates.append((c.name or urlsplit(address).path.rsplit('/', 1)[-1], address))
+            elif isinstance(getattr(c, 'children', None), (list, tuple)):
+                collect(c.children)
+    components = getattr(message, 'components', ())
+    if isinstance(components, (list, tuple)):
+        collect(components)
+    for name, address in candidates:
+        if not isinstance(name, str) or not FILENAME.fullmatch(name) or not isinstance(address, str):
+            continue
+        u = urlsplit(address)
+        if (u.scheme == 'https' and u.netloc in ('cdn.discordapp.com', 'media.discordapp.net')
+                and u.path.startswith(('/attachments/', '/ephemeral-attachments/'))
+                and u.path.endswith('/' + name)):
+            return name, address
+    return None
 
 
 class FileLink(discord.ui.DynamicItem[discord.ui.Button], template=r'raid:file-link:v1:(?P<uid>[0-9]{1,20})'):
@@ -67,4 +78,6 @@ def summary(room, uid, count, filename, url=None):
     if url is not None:
         row.add_item(discord.ui.Button(label=filename, url=url))
     view.add_item(row)
+    # A V2 message only retains uploads explicitly referenced by its component tree.
+    view.add_item(discord.ui.File('attachment://' + filename))
     return view

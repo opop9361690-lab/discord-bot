@@ -25,7 +25,8 @@ class Cards(unittest.IsolatedAsyncioTestCase):
         self.assertIn('수령 대상 3명',text)
         self.assertIn('4개',text)
         self.assertIn('화삑',text)
-        self.assertNotIn('attachment://',text)
+        self.assertEqual(p[-1]['type'],13)
+        self.assertEqual(p[-1]['file']['url'],'attachment://raid-12.html')
         self.assertNotIn('<html>',text)
         self.assertEqual(p[1]['components'][1]['url'],CDN)
 
@@ -53,6 +54,11 @@ class Cards(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(it.response.send_message.await_args.kwargs['ephemeral'])
         self.assertIsNone(attachment_link(message('https://example.org/attachments/10/11/raid-12.html')))
         self.assertIsNone(attachment_link(message(CDN.replace('raid-12','raid-22'))))
+
+    async def test_v2_media_only_private_file_reference(self):
+        c=discord.FileComponent({'type':13,'name':'raid-12.html','file':{'url':CDN}},None)
+        m=message();m.attachments=[];m.components=[c]
+        self.assertEqual(attachment_link(m),('raid-12.html',CDN))
 
     async def test_count_limited_without_losing_total_and_zip_hint(self):
         room=dict(ROOM,members=list(range(1,41)))
